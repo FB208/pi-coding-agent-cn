@@ -24,7 +24,7 @@ pi --mode rpc [options]
 - **Responses（响应）**：带 `type: "response"` 的 JSON 对象，指示命令成功/失败
 - **Events（事件）**：流式输出到 stdout 的 Agent 事件（JSON 行）
 
-所有命令支持可选的 `id` 字段用于请求/响应关联。如果提供，相应的响应将包含相同的 `id`。
+所有命令支持可选的 `id` 字段用于请求/响应关联。如果提供，相应的响应将包含相同的 `id`。`bash_execution_update` 事件也会包含其来源 `bash` 命令的 `id`。
 
 ### 帧协议
 
@@ -315,6 +315,26 @@ RPC 模式使用严格的 JSONL 语义，仅使用 LF（`\n`）作为记录分�
 }
 ```
 
+#### get_available_thinking_levels
+
+列出当前模型支持的思考级别。不支持推理的模型会返回 `["off"]`。
+
+```json
+{"type": "get_available_thinking_levels"}
+```
+
+响应：
+```json
+{
+  "type": "response",
+  "command": "get_available_thinking_levels",
+  "success": true,
+  "data": {
+    "levels": ["off", "minimal", "low", "medium", "high"]
+  }
+}
+```
+
 ### 队列模式
 
 #### set_steering_mode
@@ -379,12 +399,20 @@ RPC 模式使用严格的 JSONL 语义，仅使用 LF（`\n`）作为记录分�
     "firstKeptEntryId": "abc123",
     "tokensBefore": 150000,
     "estimatedTokensAfter": 32000,
+    "usage": {
+      "input": 32000,
+      "output": 1200,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 33200,
+      "cost": {"input": 0.01, "output": 0.02, "cacheRead": 0, "cacheWrite": 0, "total": 0.03}
+    },
     "details": {}
   }
 }
 ```
 
-`estimatedTokensAfter` 是对压缩后立即重建的消息上下文的启发式估算，而非 Provider 精确的 Token 计数。
+`estimatedTokensAfter` 是对压缩后立即重建的消息上下文的启发式估算，而非 Provider 精确的 Token 计数。`usage` 报告生成摘要的一次或多次 LLM 调用；自定义压缩处理程序可能会省略它。
 
 #### set_auto_compaction
 
@@ -431,15 +459,18 @@ RPC 模式使用严格的 JSONL 语义，仅使用 LF（`\n`）作为记录分�
 
 #### bash
 
-执行 Shell 命令并将输出添加到对话上下文。
+执行 Shell 命令并将输出添加到对话上下文。命令运行时，输出会以 `bash_execution_update` 事件流式发送；响应包含最终结果。
 
 ```json
-{"type": "bash", "command": "ls -la"}
+{"id": "req-1", "type": "bash", "command": "ls -la"}
 ```
+
+提供 `id` 可将流式 `bash_execution_update` 事件与该命令关联。
 
 响应：
 ```json
 {
+  "id": "req-1",
   "type": "response",
   "command": "bash",
   "success": true,
@@ -470,7 +501,7 @@ RPC 模式使用严格的 JSONL 语义，仅使用 LF（`\n`）作为记录分�
 
 **bash 结果如何到达 LLM：**
 
-`bash` 命令立即执行并返回 `BashResult`。内部会创建一个 `BashExecutionMessage` 并存储在 Agent 的消息状态中。此消息**不会**发出事件。
+`bash` 命令立即执行并返回 `BashResult`。内部会创建一个 `BashExecutionMessage` 并存储在 Agent 的消息状态中。
 
 当下一个 `prompt` 命令发送时，所有消息（包括 `BashExecutionMessage`）在发送到 LLM 之前会被转换。`BashExecutionMessage` 会转换为包含以下格式的 `UserMessage`：
 
@@ -486,7 +517,6 @@ drwxr-xr-x ...
 
 1. Bash 输出会在**下一次 prompt** 时包含在 LLM 上下文中，而非立即
 2. 可以在 prompt 之前执行多个 bash 命令；所有输出都会被包含
-3. `BashExecutionMessage` 本身不会发出事件
 
 #### abort_bash
 
@@ -542,7 +572,7 @@ drwxr-xr-x ...
 }
 ```
 
-`tokens` 包含当前会话状态的助手使用量总计。`contextUsage` 包含用于压缩和底部显示的实际当前上下文窗口估计值。
+`tokens` 和 `cost` 包含整个会话中的助手消息、工具报告的用量，以及 compaction/branch-summary 摘要生成用量。`contextUsage` 包含用于压缩和底部显示的实际当前上下文窗口估计值。
 
 当没有模型或上下文窗口可用时，`contextUsage` 被省略。在压缩后直到新的压缩后助手响应提供有效的使用量数据前，`contextUsage.tokens` 和 `contextUsage.percent` 为 `null`。
 
@@ -807,7 +837,7 @@ drwxr-xr-x ...
 
 ## 事件
 
-事件作为 JSON 行流式输出到 stdout。事件**不**包含 `id` 字段（只有响应包含）。
+事件作为 JSON 行流式输出到 stdout。事件通常不包含 `id` 字段；当来源 `bash` 命令提供了 `id` 时，`bash_execution_update` 会包含该值。
 
 ### 事件类型
 
@@ -821,6 +851,7 @@ drwxr-xr-x ...
 | `message_start`         | 消息开始                                                             |
 | `message_update`        | 流式更新（文本/思考/工具调用增量）                                   |
 | `message_end`           | 消息完成                                                             |
+| `bash_execution_update` | 直接 RPC Bash 命令的输出片段                                          |
 | `tool_execution_start`  | 工具开始执行                                                         |
 | `tool_execution_update` | 工具执行进度（流式输出）                                             |
 | `tool_execution_end`    | 工具完成                                                             |
@@ -829,6 +860,9 @@ drwxr-xr-x ...
 | `compaction_end`        | 压缩完成                                                             |
 | `auto_retry_start`      | 自动重试开始（临时错误后）                                           |
 | `auto_retry_end`        | 自动重试完成（成功或最终失败）                                       |
+| `summarization_retry_scheduled` | 为临时压缩或分支摘要错误安排重试                              |
+| `summarization_retry_attempt_start` | 重试的摘要请求开始                                        |
+| `summarization_retry_finished` | 摘要重试循环结束                                                |
 | `extension_error`       | 扩展抛出错误                                                         |
 
 ### agent_start
@@ -926,6 +960,20 @@ Agent 开始处理 prompt 时发出。
 {"type":"message_update","message":{...},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Hello world","partial":{...}}}
 ```
 
+### bash_execution_update
+
+直接执行 `bash` 命令时，每个输出片段都会触发一次该事件。`id` 与命令的 `id` 一致，客户端可据此把输出关联到正确的命令。
+
+命令运行期间会流式发送全部输出，即使最终 `bash` 响应中的 `output` 被截断也不例外。
+
+```json
+{
+  "type": "bash_execution_update",
+  "id": "req-1",
+  "delta": "total 48\n"
+}
+```
+
 ### tool_execution_start / tool_execution_update / tool_execution_end
 
 工具开始、流式进度和完成执行时发出。
@@ -1002,6 +1050,14 @@ Agent 开始处理 prompt 时发出。
     "firstKeptEntryId": "abc123",
     "tokensBefore": 150000,
     "estimatedTokensAfter": 32000,
+    "usage": {
+      "input": 32000,
+      "output": 1200,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 33200,
+      "cost": {"input": 0.01, "output": 0.02, "cacheRead": 0, "cacheWrite": 0, "total": 0.03}
+    },
     "details": {}
   },
   "aborted": false,
@@ -1044,6 +1100,36 @@ Agent 开始处理 prompt 时发出。
   "success": false,
   "attempt": 3,
   "finalError": "529 overloaded_error: Overloaded"
+}
+```
+
+### summarization_retry_scheduled / summarization_retry_attempt_start / summarization_retry_finished
+
+压缩或分支摘要在遇到临时 Provider 错误并重试时，会发出这些事件。它们使用与助手回合自动重试相同的重试设置。
+
+```json
+{
+  "type": "summarization_retry_scheduled",
+  "attempt": 1,
+  "maxAttempts": 3,
+  "delayMs": 2000,
+  "errorMessage": "terminated"
+}
+```
+
+```json
+{
+  "type": "summarization_retry_attempt_start",
+  "source": "compaction",
+  "reason": "threshold"
+}
+```
+
+对于分支摘要，`source` 为 `"branchSummary"`，且不存在 `reason`。
+
+```json
+{
+  "type": "summarization_retry_finished"
 }
 ```
 
@@ -1356,10 +1442,20 @@ Agent 开始处理 prompt 时发出。
   "toolCallId": "call_123",
   "toolName": "bash",
   "content": [{"type": "text", "text": "total 48\ndrwxr-xr-x ..."}],
+  "usage": {
+    "input": 100,
+    "output": 50,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "totalTokens": 150,
+    "cost": {"input": 0.0003, "output": 0.00075, "cacheRead": 0, "cacheWrite": 0, "total": 0.00105}
+  },
   "isError": false,
   "timestamp": 1733234567890
 }
 ```
+
+`usage` 是可选字段，用于报告工具执行的嵌套 LLM 工作。存在时，它会计入会话 Token 和成本总计。
 
 ### BashExecutionMessage
 

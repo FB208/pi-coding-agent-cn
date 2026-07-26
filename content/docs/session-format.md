@@ -104,6 +104,7 @@ interface ToolResultMessage {
   toolName: string;
   content: (TextContent | ImageContent)[];
   details?: any;      // Tool-specific metadata
+  usage?: Usage;      // Nested LLM work performed by the tool
   isError: boolean;
   timestamp: number;
 }
@@ -248,9 +249,18 @@ interface SessionEntryBase {
 {"type":"compaction","id":"f6g7h8i9","parentId":"e5f6g7h8","timestamp":"2024-12-03T14:10:00.000Z","summary":"User discussed X, Y, Z...","firstKeptEntryId":"c3d4e5f6","tokensBefore":50000}
 ```
 
+较新的 Harness 生成的压缩条目会直接在条目中嵌入压缩后保留的上下文，而不是使用 `firstKeptEntryId`：
+
+```json
+{"type":"compaction","id":"f6g7h8i9","parentId":"e5f6g7h8","timestamp":"2024-12-03T14:10:00.000Z","summary":"User discussed X, Y, Z...","tokensBefore":50000,"retainedTail":[{"role":"user","content":"latest request"},{"role":"assistant","content":[{"type":"text","text":"latest reply"}],"provider":"anthropic","model":"claude-sonnet-4-5","usage":{...},"stopReason":"stop"}]}
+```
+
 可选字段：
+- `usage`：生成摘要时的 LLM 用量；计入会话 Token 和成本总计
+- `retainedTail`：压缩后保留的具体 `AgentMessage[]`。它仅为兼容旧会话而可选。较新的 Harness 生成的压缩条目会包含它，因此无需遍历压缩条目之前的旧条目即可从该检查点重建上下文。
 - `details`：特定于实现的数据（例如，`{ readFiles: string[], modifiedFiles: string[] }`用于默认值，或用于扩展的自定义数据）
 - `fromHook`：`true`（如果由扩展生成），`false`/`undefined`（如果由 pi 生成）（旧字段名称）
+- `firstKeptEntryId`：用于兼容旧版条目格式。
 
 <a id="branchsummaryentry"></a>
 ### 分支摘要条目
@@ -262,6 +272,7 @@ interface SessionEntryBase {
 ```
 
 可选字段：
+- `usage`：生成摘要时的 LLM 用量；计入会话 Token 和成本总计
 - `details`：默认的文件跟踪数据 (`{ readFiles: string[], modifiedFiles: string[] }`)，或扩展的自定义数据
 - `fromHook`：`true`（如果由扩展生成），`false`/`undefined`（如果由 pi 生成）（旧字段名称）
 
@@ -335,7 +346,8 @@ interface SessionEntryBase {
 1. 收集路径上的所有条目
 2. 如果`CompactionEntry`在路径上：
    - 首先包括压缩条目
-   - 然后从`firstKeptEntryId`开始进行压缩
+   - 如果存在 `retainedTail`，它会作为自包含检查点，并包含压缩之后的条目
+   - 否则包含从 `firstKeptEntryId` 到压缩条目的内容
    - 然后是压缩后的条目
 3. 保留选定范围内的非消息条目，以便交互模式可以呈现它们
 
@@ -344,10 +356,12 @@ interface SessionEntryBase {
 1. 从完整路径中提取当前模型和思维水平设置
 2. 将选定的条目转换为消息：
    - `message`-> 存储`AgentMessage`
-   - `compaction`->`compactionSummary`
+   - `compaction`->`compactionSummary`，存在时再加上 `retainedTail`
    - `branch_summary`->`branchSummary`
    - `custom_message`->`CustomMessage`
    - `custom`-> 无上下文消息
+
+这使较新的压缩条目能够充当自包含检查点。`retainedTail` 仅为保证只存储 `firstKeptEntryId` 的旧会话仍可正确加载而保持可选。
 
 <a id="parsing-example"></a>
 ## 解析示例

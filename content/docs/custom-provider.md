@@ -267,7 +267,7 @@ models: [{
 ```
 
 将`openrouter`用于 OpenRouter 样式`reasoning: { effort }`控件。将`together`用于 Together 样式`reasoning: { enabled }`控件；对于`supportsReasoningEffort`，它还会发送`reasoning_effort`。对于读取`qwen-chat-template`并需要`chat_template_kwargs.enable_thinking`的本地 Qwen 兼容服务器，请使用`preserve_thinking`。
-将`cacheControlFormat: "anthropic"`用于与 OpenAI 兼容的提供程序，这些提供程序通过系统提示、最后一个工具定义和最后一个用户/assistant文本内容上的`cache_control`公开人类风格的提示缓存。
+将 `cacheControlFormat: "anthropic"` 用于与 OpenAI 兼容的 Provider，这些 Provider 通过系统提示词、最后一个工具定义，以及最后一个用户、助手或工具结果文本内容上的 `cache_control` 提供 Anthropic 风格的提示词缓存。
 
 对于使用`api: "anthropic-messages"`的人类兼容提供者，请在其上游模型需要自适应思维的模型或提供者上设置`compat.forceAdaptiveThinking: true`（`thinking.type: "adaptive"`加`output_config.effort`）。内置自适应克劳德模型会自动设置此功能。仅针对发出空思维签名并期望重播时`compat.allowEmptySignature: true`的提供者设置`signature: ""`。
 
@@ -760,6 +760,8 @@ interface ProviderModelConfig {
     supportsDeveloperRole?: boolean;
     supportsReasoningEffort?: boolean;
     supportsUsageInStreaming?: boolean;
+    supportsStrictMode?: boolean;
+    supportsOpenAIGrammarTools?: boolean; // openai-completions/openai-responses; false falls back to normal function tools
     maxTokensField?: "max_completion_tokens" | "max_tokens";
     requiresToolResultName?: boolean;
     requiresAssistantAfterToolResult?: boolean;
@@ -778,9 +780,10 @@ interface ProviderModelConfig {
     supportsCacheControlOnTools?: boolean;
     forceAdaptiveThinking?: boolean;
     allowEmptySignature?: boolean;
+    supportsStrictTools?: boolean;
   };
 }
 ```
 
 `openrouter`发送`reasoning: { effort }`。`deepseek`发送 `thinking: { type: "enabled" | "disabled" }` and `reasoning_effort` when enabled. `together` sends `reasoning: { enabled }` and also `reasoning_effort` when `supportsReasoningEffort` is enabled. `qwen` is for DashScope-style top-level `enable_thinking`. Use `qwen-chat-template` for local Qwen-compatible servers that read `chat_template_kwargs.enable_thinking` and need `preserve_thinking`. Use `chat-template` for configurable `chat_template_kwargs`, for example DeepSeek V3.x behind vLLM with `chatTemplateKwargs: { "thinking": { "$var": "thinking.enabled" } }`.
-`cacheControlFormat: "anthropic"`将人类风格的`cache_control`标记应用于系统提示、最后一个工具定义和最后一个用户/assistant文本内容。
+`cacheControlFormat: "anthropic"` 将 Anthropic 风格的 `cache_control` 标记应用于系统提示词、最后一个工具定义，以及最后一个用户、助手或工具结果文本内容。

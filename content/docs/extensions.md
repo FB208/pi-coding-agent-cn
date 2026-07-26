@@ -469,6 +469,7 @@ pi.on("session_before_compact", async (event, ctx) => {
       summary: "...",
       firstKeptEntryId: preparation.firstKeptEntryId,
       tokensBefore: preparation.tokensBefore,
+      // usage: summaryResponse.usage, // Optional; included in session totals
     }
   };
 });
@@ -490,7 +491,13 @@ pi.on("session_before_tree", async (event, ctx) => {
   const { preparation, signal } = event;
   return { cancel: true };
   // OR provide custom summary:
-  return { summary: { summary: "...", details: {} } };
+  return {
+    summary: {
+      summary: "...",
+      // usage: summaryResponse.usage, // Optional; included in session totals
+      details: {},
+    },
+  };
 });
 
 pi.on("session_tree", async (event, ctx) => {
@@ -817,7 +824,7 @@ pi.on("tool_call", (event) => {
 
 - 处理程序按扩展加载顺序运行
 - 每个处理程序看到之前处理程序更改后的最新结果
-- 处理程序可以返回部分补丁（`content`、`details` 或 `isError`）；省略的字段保持当前值
+- 处理程序可以返回部分补丁（`content`、`details`、`isError` 或 `usage`）；省略的字段保持当前值
 
 使用 `ctx.signal` 在处理程序内部执行嵌套的异步工作。这让 Esc 可以取消扩展启动的模型调用、`fetch()` 和其他支持中止感知的操作。
 
@@ -826,7 +833,7 @@ import { isBashToolResult } from "@earendil-works/pi-coding-agent";
 
 pi.on("tool_result", async (event, ctx) => {
   // event.toolName, event.toolCallId, event.input
-  // event.content, event.details, event.isError
+  // event.content, event.details, event.isError, event.usage
 
   if (isBashToolResult(event)) {
     // event.details is typed as BashToolDetails
@@ -839,7 +846,7 @@ pi.on("tool_result", async (event, ctx) => {
   });
 
   // Modify result:
-  return { content: [...], details: {...}, isError: false };
+  return { content: [...], details: {...}, isError: false, usage: nestedModelUsage };
 });
 ```
 
@@ -981,9 +988,9 @@ ctx.sessionManager.buildContextEntries()    // Active branch entries with compac
 ctx.sessionManager.getLeafId()              // Current leaf entry ID
 ```
 
-### ctx.modelRegistry / ctx.model
+### ctx.modelRegistry / ctx.model / ctx.thinkingLevel
 
-访问模型、Provider 和已解析的身份验证信息。`ctx.modelRegistry.getProvider(id)` 返回有效的 pi-ai Provider；`getProviderAuth(id)` 无需已加载模型即可解析其当前 API 密钥、标头、基础 URL 和 Provider 作用域环境。`ctx.model` 是当前活动模型。
+访问模型、Provider 和已解析的身份验证信息。`ctx.modelRegistry.getProvider(id)` 返回有效的 pi-ai Provider；`getProviderAuth(id)` 无需已加载模型即可解析其当前 API 密钥、标头、基础 URL 和 Provider 作用域环境。`ctx.model` 是当前活动模型，`ctx.thinkingLevel` 是其当前生效的思考级别。
 
 ### ctx.signal
 
@@ -1948,6 +1955,7 @@ pi.registerTool({
     return {
       content: [{ type: "text", text: "Done" }],  // Sent to LLM
       details: { data: result },                   // For rendering & state
+      // usage: nestedModelResponse.usage,          // Optional nested LLM usage
       // Optional: stop after this tool batch when every finalized tool result
       // in the batch also returns terminate: true.
       terminate: true,
@@ -1959,6 +1967,8 @@ pi.registerTool({
   renderResult(result, options, theme, context) { ... },
 });
 ```
+
+**用量统计：** 如果工具进行了嵌套 LLM 调用，请以 `usage` 返回这些调用的合计 `Usage`。Pi 会将其持久化到工具结果，并纳入页脚、`/session` 和 RPC 会话总计。`tool_result` 处理程序可以检查或替换该值。
 
 **错误信号：** 要将工具执行标记为失败（在结果上设置 `isError: true` 并报告给 LLM），从 `execute` 抛出错误。返回值永远不会设置错误标志，无论返回对象中包含什么属性。
 
@@ -2103,7 +2113,15 @@ const bashTool = createBashTool(cwd, {
 });
 ```
 
-完整 SSH 示例请参见 [examples/extensions/ssh.ts](https://github.com/earendil-works/pi/tree/main/packages/coding-agent/examples/extensions/ssh.ts)，包含 `--ssh` 标志。
+`createBashTool()` 会通过 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL` 和 `PI_REASONING_LEVEL` 向命令公开当前会话。注入发生在 `spawnHook` 之前，因此钩子会在 `env` 中接收这些值，并可像上面那样展开现有环境以保留它们。设置 `exposeSessionEnvironment: false` 可将其禁用：
+
+```typescript
+const bashTool = createBashTool(cwd, {
+  exposeSessionEnvironment: false,
+});
+```
+
+变量含义请参阅 [Bash 工具会话环境](environment-variables.md#bash-tool-session-environment)。完整 SSH 示例请参见 [examples/extensions/ssh.ts](https://github.com/earendil-works/pi/tree/main/packages/coding-agent/examples/extensions/ssh.ts)，包含 `--ssh` 标志。
 
 ### 输出截断
 
@@ -2800,7 +2818,7 @@ ctx.ui.setEditorComponent((tui, theme, keybindings) =>
 import { Text } from "@earendil-works/pi-tui";
 
 pi.registerMessageRenderer("my-extension", (message, options, theme) => {
-  const { expanded } = options;
+  const { expanded, outputPad } = options;
   let text = theme.fg("accent", `[${message.customType}] `);
   text += message.content;
 
@@ -2808,7 +2826,7 @@ pi.registerMessageRenderer("my-extension", (message, options, theme) => {
     text += "\n" + theme.fg("dim", JSON.stringify(message.details, null, 2));
   }
 
-  return new Text(text, 0, 0);
+  return new Text(text, outputPad, 0);
 });
 ```
 
