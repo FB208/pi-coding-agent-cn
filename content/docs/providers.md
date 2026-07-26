@@ -20,9 +20,10 @@ Pi 通过 OAuth 支持订阅制提供商，也通过环境变量或身份验证�
 - Claude Pro/Max
 - GitHub Copilot
 - xAI（Grok/X 订阅）
+- OpenRouter（通过 OAuth 生成 API 密钥，费用从 OpenRouter 余额中扣除）
 - Radius
 
-使用 `/logout` 清除凭据。令牌存储在 `~/.pi/agent/auth.json` 中，过期时会自动刷新。
+使用 `/logout` 清除凭据。令牌存储在 `~/.pi/agent/auth.json` 中，过期时会自动刷新。OpenRouter 则会生成一个由用户控制、不会自动过期的 API 密钥。
 
 ### OpenAI Codex
 
@@ -42,6 +43,12 @@ Anthropic 订阅身份验证适用于 Claude Pro/Max 账户。第三方工具框
 
 - 运行 `/login xai`，然后选择 **Use a subscription**
 - 仍可通过 **Use an API key** 使用 `XAI_API_KEY`
+
+### OpenRouter
+
+- 运行 `/login openrouter`，然后选择 **Sign in with OpenRouter**，打开 OpenRouter PKCE 授权流程
+- 授权会创建一个由用户控制的 OpenRouter API 密钥，费用从 OpenRouter 余额中扣除
+- 仍可通过 **Use an API key** 使用 `OPENROUTER_API_KEY`
 
 ### Radius
 
@@ -87,6 +94,8 @@ pi
 | Kimi For Coding | `KIMI_API_KEY` | `kimi-coding` |
 | MiniMax | `MINIMAX_API_KEY` | `minimax` |
 | MiniMax（中国） | `MINIMAX_CN_API_KEY` | `minimax-cn` |
+| Qwen Token Plan | `QWEN_TOKEN_PLAN_API_KEY` | `qwen-token-plan` |
+| Qwen Token Plan（中国） | `QWEN_TOKEN_PLAN_CN_API_KEY` | `qwen-token-plan-cn` |
 | Xiaomi MiMo | `XIAOMI_API_KEY` | `xiaomi` |
 | Xiaomi MiMo Token Plan（中国） | `XIAOMI_TOKEN_PLAN_CN_API_KEY` | `xiaomi-token-plan-cn` |
 | Xiaomi MiMo Token Plan（阿姆斯特丹） | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` | `xiaomi-token-plan-ams` |
@@ -109,6 +118,8 @@ pi
   "opencode": { "type": "api_key", "key": "..." },
   "opencode-go": { "type": "api_key", "key": "..." },
   "together": { "type": "api_key", "key": "..." },
+  "qwen-token-plan":  { "type": "api_key", "key": "sk-sp-..." },
+  "qwen-token-plan-cn": { "type": "api_key", "key": "sk-sp-..." },
   "xiaomi": { "type": "api_key", "key": "..." },
   "xiaomi-token-plan-cn":  { "type": "api_key", "key": "..." },
   "xiaomi-token-plan-ams": { "type": "api_key", "key": "..." },

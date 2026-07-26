@@ -389,6 +389,8 @@ Direct OpenAI GPT-5.6 Sol、Terra 和 Luna 默认使用`272000`上下文窗口�
 
 一些与人类兼容的提供者发出带有空签名的思维块，并且仍然期望它们重播。仅针对这些提供者将`allowEmptySignature`设置为`true`；真正的人择拒绝空洞的思维签名。
 
+内置 Anthropic 模型会在其模型元数据中启用 `supportsStrictTools`。当自定义 Anthropic 兼容模型的端点接受严格 JSON Schema 工具定义时，必须将其设置为 `true`。
+
 ```json
 {
   "providers": {
@@ -422,6 +424,7 @@ Direct OpenAI GPT-5.6 Sol、Terra 和 Luna 默认使用`272000`上下文窗口�
 |`supportsCacheControlOnTools`|提供程序是否接受工具定义上的人类风格`cache_control`标记。默认值：`true`。|
 |`forceAdaptiveThinking`|是否为该模型发送自适应思维（`thinking.type: "adaptive"`加`output_config.effort`）。内置自适应模型会自动设置此值。默认值：`false`。|
 |`allowEmptySignature`|是否将空思维签名重播为`signature: ""`而不是将思维转换为文本。默认值：`false`。|
+|`supportsStrictTools`|Provider 是否接受严格 JSON Schema 工具定义。默认值：`false`；内置 Anthropic 模型会在生成的元数据中启用它。|
 
 <a id="openai-compatibility"></a>
 ## OpenAI 兼容性
@@ -460,10 +463,11 @@ Direct OpenAI GPT-5.6 Sol、Terra 和 Luna 默认使用`272000`上下文窗口�
 |`requiresReasoningContentOnAssistantMessages`|启用推理时，在所有重播的助理消息中包含空`reasoning_content`|
 |`thinkingFormat`|使用`reasoning_effort`、`openrouter`、`deepseek`、`together`、`zai`、`qwen`、`chat-template`或`qwen-chat-template`思维参数|
 |`chatTemplateKwargs`|`chat_template_kwargs`的`thinkingFormat: "chat-template"`值；使用`{ "$var": "thinking.enabled" }`或`{ "$var": "thinking.effort" }`来获取 pi 控制的思维值|
-|`cacheControlFormat`|在系统提示、最后一个工具定义和最后一个用户/assistant文本内容上使用人类风格的`cache_control`标记。目前仅支持`anthropic`。|
+|`cacheControlFormat`|在系统提示词、最后一个工具定义，以及最后一个用户、助手或工具结果文本内容上使用 Anthropic 风格的 `cache_control` 标记。目前仅支持 `anthropic`。|
 |`sendSessionAffinityHeaders`|对于`openai-completions`，在启用缓存时从会话 ID 发送会话关联标头。默认值：`false`。|
 |`sessionAffinityFormat`|For`openai-completions`and`openai-responses`, the session-affinity header format:`openai`sends`session_id`/`x-client-request-id`(completions also`x-session-affinity`),`openai-nosession`omits the underscore-containing`session_id`header,`openrouter`发送`x-session-id`。不影响`prompt_cache_key`主体参数。默认：自动检测。|
-|`supportsStrictMode`|在工具定义中包含`strict`字段|
+|`supportsStrictMode`|Provider 是否接受严格 JSON Schema 函数工具定义。默认值取决于 API；内置 OpenAI 模型带有明确的能力元数据。|
+|`supportsOpenAIGrammarTools`|OpenAI 兼容 APIs 是否支持自定义 Lark/正则语法工具。为 `false` 时，语法约束工具会回退为普通函数工具。默认值：`false`；内置模型目录会为 OpenAI、OpenAI Codex、Azure OpenAI、GitHub Copilot、opencode 和 Cloudflare AI Gateway 上的 GPT-5+ 模型启用它。|
 |`deferredToolsMode`|使用提供商特定的延迟工具序列化。目前仅支持 `"kimi"`，用于 Kimi 的 OpenAI 兼容 Chat Completions 格式。|
 |`supportsLongCacheRetention`|当缓存保留为`long`时，提供程序是否接受长缓存保留：对于 OpenAI 提示缓存，为`prompt_cache_retention: "24h"`，或在`cacheControlFormat`为`anthropic`时接受`cache_control.ttl: "1h"`。默认值：`true`。|
 |`openRouterRouting`|OpenRouter 提供商的路由首选项。该对象按原样发送到 [OpenRouter API 请求](https://openrouter.ai/docs/guides/routing/provider-selection)的`provider`字段中。|

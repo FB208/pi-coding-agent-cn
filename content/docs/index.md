@@ -68,6 +68,7 @@ pi
 
 ## 参考
 
+- [环境变量](environment-variables.md) - Pi 进程配置以及 Bash 工具可用的会话元数据。
 - [会话格式](session-format.md) - JSONL 会话文件格式、条目类型和 SessionManager API。
 
 ## 平台设置

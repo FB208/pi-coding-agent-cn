@@ -1,6 +1,6 @@
 {
   "compaction.md": {
-    "sha256": "2ba4c91fbe426d2c2c37ebfd3171d0c0c1caddba6d2487abb1abcb692ea1b6d7",
+    "sha256": "d8ec55ccb1ae70d47548085e5e185f3edf3f9ec6febb25a2173482bc90b90d92",
     "headings": [
       {
         "level": 1,
@@ -110,7 +110,7 @@
     ]
   },
   "custom-provider.md": {
-    "sha256": "2b1ba3777d74e88596bf677b9f009f8b04ad98e9a1d0d35a206456dfcf21e640",
+    "sha256": "c790c88aa9f9390251cbb11c35e794a0a05139f0cd579bf129dbb25e056fabd7",
     "headings": [
       {
         "level": 1,
@@ -240,7 +240,7 @@
     ]
   },
   "extensions.md": {
-    "sha256": "6e5a3b2f08bd3fd9233b877185e10d809be995a868ad4aeaf3826249cb1a9a72",
+    "sha256": "4d75efbcd5ec6e4d95f763c8a376287cba47639004f62725df519e8cf30e8f6d",
     "headings": [
       {
         "level": 1,
@@ -448,7 +448,7 @@
       },
       {
         "level": 3,
-        "id": "ctxmodelregistry-ctxmodel"
+        "id": "ctxmodelregistry-ctxmodel-ctxthinkinglevel"
       },
       {
         "level": 3,
@@ -725,7 +725,7 @@
     ]
   },
   "index.md": {
-    "sha256": "019dad711f0beee05694690137a07a725806fd3aad60586d116b64953e66f9db",
+    "sha256": "f49d686f8889dea3e9017f06b5f164181944c88d5a0be2ce45a3e69039c67186",
     "headings": [
       {
         "level": 1,
@@ -762,7 +762,7 @@
     ]
   },
   "json.md": {
-    "sha256": "b166c616e45554db782e68a584c77f265166d0d9959e0b54f0961a3184c83426",
+    "sha256": "4d1e05b0dd315e3a89e0888759e379e9c4644eeff3d15b8b38fa5ad6f876f05f",
     "headings": [
       {
         "level": 1,
@@ -860,7 +860,7 @@
     ]
   },
   "models.md": {
-    "sha256": "0d55e3f1afef2dfb70f7aae919c7540e63e679ed5a10453632693be61b628f16",
+    "sha256": "aa6211eadd775bbdb8bca5e5c67c6e6967024e95765edd2ef5e023013aacfec9",
     "headings": [
       {
         "level": 1,
@@ -1023,7 +1023,7 @@
     ]
   },
   "providers.md": {
-    "sha256": "3a1ecdd9e116db8466c7cbcc63547dcd7d5e39100341ffc7b0f5bdbea091ba59",
+    "sha256": "49a263a7680b5ca13cdd7fb1b7c2a8e5db4a027d0452b7a5b89cac8a20cc88fc",
     "headings": [
       {
         "level": 1,
@@ -1052,6 +1052,10 @@
       {
         "level": 3,
         "id": "xai-grokx-subscription"
+      },
+      {
+        "level": 3,
+        "id": "openrouter"
       },
       {
         "level": 3,
@@ -1177,7 +1181,7 @@
     ]
   },
   "rpc.md": {
-    "sha256": "0078a7740e6c471b0f6e3d5ecb1692088b31bcd04ff0c3be6f1f4ed8f98a5440",
+    "sha256": "bdc08df39db9305a05bd80a0be87f4f4de022948291804942c6fbe256fbcec9c",
     "headings": [
       {
         "level": 1,
@@ -1262,6 +1266,10 @@
       {
         "level": 4,
         "id": "cyclethinkinglevel"
+      },
+      {
+        "level": 4,
+        "id": "getavailablethinkinglevels"
       },
       {
         "level": 3,
@@ -1397,6 +1405,10 @@
       },
       {
         "level": 3,
+        "id": "bashexecutionupdate"
+      },
+      {
+        "level": 3,
         "id": "toolexecutionstart-toolexecutionupdate-toolexecutionend"
       },
       {
@@ -1410,6 +1422,10 @@
       {
         "level": 3,
         "id": "autoretrystart-autoretryend"
+      },
+      {
+        "level": 3,
+        "id": "summarizationretryscheduled-summarizationretryattemptstart-summarizationretryfinished"
       },
       {
         "level": 3,
@@ -1518,7 +1534,7 @@
     ]
   },
   "sdk.md": {
-    "sha256": "3fc83f660ccd37d392256cd894c390c84ad3386f5be76db316b1553ab99040d3",
+    "sha256": "64ff7192df32e3ec4e9f55bf5caa38452c01326ede5bf8cfbdc84eb76e872ac9",
     "headings": [
       {
         "level": 1,
@@ -1680,7 +1696,7 @@
     ]
   },
   "session-format.md": {
-    "sha256": "8c9b05fc65ee5539cfdd14f250a0d153d2a0594490bb3792917271b237264ed5",
+    "sha256": "4ac9a065fe32e98813989d1489ab045ad0043b46c655c0505eda0f8d76c83772",
     "headings": [
       {
         "level": 1,
@@ -1862,7 +1878,7 @@
     ]
   },
   "settings.md": {
-    "sha256": "1136ebf2576d833645b700191436a698bc748af3c890d8522c1df9350d2af833",
+    "sha256": "090466b91891c91be263507650ab894e91e1c784ae00a7c7ed7f9440be3fffac",
     "headings": [
       {
         "level": 1,
@@ -2378,7 +2394,7 @@
     ]
   },
   "usage.md": {
-    "sha256": "666e5ced61a2020d61ccf1f7c11c6bc0f105159b81bdde51c826d211b0da4899",
+    "sha256": "fd0aa909bd6c74b4df83a66b624b274ea67a7c8c9992e49c1c03698cb6dc9711",
     "headings": [
       {
         "level": 1,
@@ -2461,10 +2477,6 @@
         "id": "examples"
       },
       {
-        "level": 3,
-        "id": "environment-variables"
-      },
-      {
         "level": 2,
         "id": "design-principles"
       }
@@ -2505,6 +2517,31 @@
       {
         "level": 2,
         "id": "troubleshooting"
+      }
+    ]
+  },
+  "environment-variables.md": {
+    "sha256": "c562dc9774cc0ba945d1e31d9ba5b472bdd3b9f28694941257d2e97b980fb77c",
+    "headings": [
+      {
+        "level": 1,
+        "id": "environment-variables"
+      },
+      {
+        "level": 2,
+        "id": "process-marker"
+      },
+      {
+        "level": 2,
+        "id": "bash-tool-session-environment"
+      },
+      {
+        "level": 3,
+        "id": "custom-bash-tools"
+      },
+      {
+        "level": 2,
+        "id": "pi-process-configuration"
       }
     ]
   }

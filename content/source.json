@@ -1,7 +1,7 @@
 {
-  "version": "0.80.10",
-  "commit": "94373d815d2b4a3a48864d5341afc824b8db45e3",
-  "syncedAt": "2026-07-20",
+  "version": "0.82.1",
+  "commit": "5bc1c2c0a6f07e00e8c240304182f213ab8d311f",
+  "syncedAt": "2026-07-26",
   "repository": "https://github.com/earendil-works/pi",
   "docsPath": "packages/coding-agent/docs"
 }

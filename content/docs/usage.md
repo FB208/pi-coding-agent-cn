@@ -11,7 +11,7 @@
 - **启动标头** - 快捷键、已加载的上下文文件、提示词模板、技能和扩展
 - **消息** - 用户消息、助手回复、工具调用、工具结果、通知、错误和扩展 UI
 - **编辑器** - 输入内容的位置；边框颜色表示当前思考级别
-- **页脚** - 工作目录、会话名称、令牌/缓存用量、成本、上下文用量和当前模型
+- **页脚** - 工作目录、会话名称、令牌/缓存用量、成本、上下文用量和当前模型。总计包含助手响应、工具报告的用量和摘要生成用量
 
 编辑器可以暂时由 `/settings` 等内置 UI 或自定义扩展 UI 替代。
 
@@ -287,19 +287,6 @@ pi --tools read,grep,find,ls -p "Review the code"
 # Disable one extension or built-in tool while keeping the rest available
 pi --exclude-tools ask_question
 ```
-
-### 环境变量
-
-| 变量 | 说明 |
-|----------|-------------|
-| `PI_CODING_AGENT_DIR` | 覆盖配置目录；默认为 `~/.pi/agent` |
-| `PI_CODING_AGENT_SESSION_DIR` | 覆盖会话存储目录；会被 `--session-dir` 覆盖 |
-| `PI_PACKAGE_DIR` | 覆盖包目录，适用于 Nix/Guix 存储路径 |
-| `PI_OFFLINE` | 禁用启动时的网络操作，包括更新检查、包更新检查和安装/更新遥测 |
-| `PI_SKIP_VERSION_CHECK` | 跳过启动时的 Pi 版本更新检查，阻止向 `pi.dev` 请求最新版本 |
-| `PI_TELEMETRY` | 覆盖安装/更新遥测和提供商归因标头：`1`/`true`/`yes` 或 `0`/`false`/`no`。这不会禁用更新检查 |
-| `PI_CACHE_RETENTION` | 在支持时设为 `long` 以使用扩展的提示词缓存 |
-| `VISUAL`、`EDITOR` | 未设置 `externalEditor` 时供 Ctrl+G 使用的备用外部编辑器；Windows 默认为记事本，其他平台默认为 `nano` |
 
 ## 设计原则
 
