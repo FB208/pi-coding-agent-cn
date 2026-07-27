@@ -162,8 +162,8 @@
   ],
   "source": {
     "version": "0.82.1",
-    "commit": "5bc1c2c0a6f07e00e8c240304182f213ab8d311f",
-    "syncedAt": "2026-07-26",
+    "commit": "cee5ff7520d8828bed9955ef00419e995d1f91e0",
+    "syncedAt": "2026-07-27",
     "repository": "https://github.com/earendil-works/pi",
     "docsPath": "packages/coding-agent/docs"
   },
@@ -2878,6 +2878,46 @@
       ],
       "sha256": "4f97e4c4899da76a0fb70d28d2bcca1de3e05136ef0b065ca3cca3739317d49d"
     },
+    "environment-variables": {
+      "title": "环境变量",
+      "path": "environment-variables.md",
+      "markdown": "<a id=\"environment-variables\"></a>\n# 环境变量\n\nPi 以三种方式使用环境变量：\n\n- 诸如 `PI_OFFLINE` 的变量用于配置 Pi 进程。\n- Pi 会设置 `PI_CODING_AGENT`，使子进程能够检测自己正在 Pi 内运行。\n- 由 LLM 调用的 Bash 工具所执行的命令会收到描述当前会话的 `PI_*` 变量。\n\nProvider API 密钥变量单独记录在[提供商](providers.md#environment-variables-or-auth-file)中。\n\n<a id=\"process-marker\"></a>\n## 进程标记\n\nCLI 和 RPC 入口会设置 `PI_CODING_AGENT=true`。子进程会继承该变量，并可用它检测自己正在 Pi 内运行。它不属于特定会话；通过 SDK 嵌入 Pi 时不会自动设置。\n\n<a id=\"bash-tool-session-environment\"></a>\n## Bash 工具会话环境\n\nBash 工具执行的命令会收到当前 Pi 会话状态：\n\n| 变量 | 说明 |\n|----------|-------------|\n| `PI_SESSION_ID` | 当前会话 ID |\n| `PI_SESSION_FILE` | 当前会话 JSONL 文件的绝对路径；临时会话中不设置 |\n| `PI_PROVIDER` | 当前选择的模型 Provider |\n| `PI_MODEL` | 当前选择的模型 ID |\n| `PI_REASONING_LEVEL` | 当前生效的推理级别：`off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max` |\n\n这些值在每条命令启动时解析。因此，切换模型或更改推理级别后，无需重启 Pi，下一条 Bash 命令即可获得新值。`PI_PROVIDER` 和 `PI_MODEL` 标识所选择的 Pi 模型，而不是路由器可能在内部选择的其他上游模型。\n\n当被询问正在运行哪个模型或 Provider 时，请检查这些变量，不要根据系统提示词进行推断：\n\n```bash\nprintf '%s/%s\\n' \"$PI_PROVIDER\" \"$PI_MODEL\"\nprintf 'reasoning=%s session=%s\\n' \"$PI_REASONING_LEVEL\" \"$PI_SESSION_ID\"\n```\n\n如果会话是持久化的，可以直接检查会话文件：\n\n```bash\nif [ -n \"$PI_SESSION_FILE\" ]; then\n  tail -n 1 \"$PI_SESSION_FILE\"\nfi\n```\n\n这些变量会注入到可由 LLM 调用的 Bash 工具中，不会注入到用户输入的 `!` 或 `!!` 命令中。\n\n<a id=\"custom-bash-tools\"></a>\n### 自定义 Bash 工具\n\n使用 `createBashTool()` 创建的 Bash 工具注册到 Pi 后，默认会公开会话环境。注入发生在 `spawnHook` 之前，因此钩子会通过 `ctx.env` 接收这些变量：\n\n```typescript\nconst bashTool = createBashTool(cwd, {\n  spawnHook: (ctx) => ({\n    ...ctx,\n    env: { ...ctx.env, CI: \"1\" },\n  }),\n});\n```\n\n可独立于 Spawn 钩子禁用会话元数据：\n\n```typescript\nconst bashTool = createBashTool(cwd, {\n  exposeSessionEnvironment: false,\n  spawnHook: (ctx) => ctx,\n});\n```\n\n禁用后，Pi 会移除这些变量继承到的值，避免嵌套 Pi 进程暴露过时的父会话元数据。\n\n<a id=\"pi-process-configuration\"></a>\n## Pi 进程配置\n\n以下变量由 Pi 自身读取：\n\n| 变量 | 说明 |\n|----------|-------------|\n| `PI_CODING_AGENT_DIR` | 覆盖配置目录；默认为 `~/.pi/agent` |\n| `PI_CODING_AGENT_SESSION_DIR` | 覆盖会话存储目录；其优先级低于 `--session-dir` |\n| `PI_PACKAGE_DIR` | 覆盖包目录，适用于 Nix/Guix 存储路径 |\n| `PI_OFFLINE` | 禁用启动时的网络操作，包括更新检查、包更新和安装/更新遥测 |\n| `PI_SKIP_VERSION_CHECK` | 禁用对 `pi.dev` 最新版本接口的请求 |\n| `PI_TELEMETRY` | 覆盖安装/更新遥测和 Provider 归因标头：`1`/`true`/`yes` 或 `0`/`false`/`no` |\n| `PI_CACHE_RETENTION` | 在 Provider 支持时设为 `long`，使用延长的提示词缓存 |\n| `PI_SHARE_VIEWER_URL` | 覆盖基础 URL，供此命令使用：`/share` |\n| `PI_HARDWARE_CURSOR` | 设为 `1` 以显示硬件光标；参阅[终端设置](terminal-setup.md) |\n| `VISUAL`、`EDITOR` | 未设置 `externalEditor` 时使用的外部编辑器回退项 |\n| `HTTP_PROXY`、`HTTPS_PROXY` | 代理出站 HTTP 请求 |\n\n诸如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 的 Provider 凭据和云 Provider 配置列在[提供商](providers.md#environment-variables-or-auth-file)中。\n",
+      "description": "Pi 以三种方式使用环境变量：",
+      "headingIds": {
+        "2": "环境变量",
+        "13": "进程标记",
+        "18": "bash-工具会话环境",
+        "50": "自定义-bash-工具",
+        "75": "pi-进程配置"
+      },
+      "headings": [
+        {
+          "level": 2,
+          "title": "进程标记",
+          "id": "进程标记",
+          "line": 13
+        },
+        {
+          "level": 2,
+          "title": "Bash 工具会话环境",
+          "id": "bash-工具会话环境",
+          "line": 18
+        },
+        {
+          "level": 3,
+          "title": "自定义 Bash 工具",
+          "id": "自定义-bash-工具",
+          "line": 50
+        },
+        {
+          "level": 2,
+          "title": "Pi 进程配置",
+          "id": "pi-进程配置",
+          "line": 75
+        }
+      ],
+      "sha256": "c95e455425491b7933300163a0e903e23c8d93ace624da9629667e062905e990"
+    },
     "session-format": {
       "title": "会话格式",
       "path": "session-format.md",
@@ -4534,46 +4574,6 @@
         }
       ],
       "sha256": "6d4f20a585a5f2a13bbedcef3ce07943cacd59dee5622ccb06a1383d1c140ac4"
-    },
-    "environment-variables": {
-      "title": "环境变量",
-      "path": "environment-variables.md",
-      "markdown": "<a id=\"environment-variables\"></a>\n# 环境变量\n\nPi 以三种方式使用环境变量：\n\n- 诸如 `PI_OFFLINE` 的变量用于配置 Pi 进程。\n- Pi 会设置 `PI_CODING_AGENT`，使子进程能够检测自己正在 Pi 内运行。\n- 由 LLM 调用的 Bash 工具所执行的命令会收到描述当前会话的 `PI_*` 变量。\n\nProvider API 密钥变量单独记录在[提供商](providers.md#environment-variables-or-auth-file)中。\n\n<a id=\"process-marker\"></a>\n## 进程标记\n\nCLI 和 RPC 入口会设置 `PI_CODING_AGENT=true`。子进程会继承该变量，并可用它检测自己正在 Pi 内运行。它不属于特定会话；通过 SDK 嵌入 Pi 时不会自动设置。\n\n<a id=\"bash-tool-session-environment\"></a>\n## Bash 工具会话环境\n\nBash 工具执行的命令会收到当前 Pi 会话状态：\n\n| 变量 | 说明 |\n|----------|-------------|\n| `PI_SESSION_ID` | 当前会话 ID |\n| `PI_SESSION_FILE` | 当前会话 JSONL 文件的绝对路径；临时会话中不设置 |\n| `PI_PROVIDER` | 当前选择的模型 Provider |\n| `PI_MODEL` | 当前选择的模型 ID |\n| `PI_REASONING_LEVEL` | 当前生效的推理级别：`off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max` |\n\n这些值在每条命令启动时解析。因此，切换模型或更改推理级别后，无需重启 Pi，下一条 Bash 命令即可获得新值。`PI_PROVIDER` 和 `PI_MODEL` 标识所选择的 Pi 模型，而不是路由器可能在内部选择的其他上游模型。\n\n当被询问正在运行哪个模型或 Provider 时，请检查这些变量，不要根据系统提示词进行推断：\n\n```bash\nprintf '%s/%s\\n' \"$PI_PROVIDER\" \"$PI_MODEL\"\nprintf 'reasoning=%s session=%s\\n' \"$PI_REASONING_LEVEL\" \"$PI_SESSION_ID\"\n```\n\n如果会话是持久化的，可以直接检查会话文件：\n\n```bash\nif [ -n \"$PI_SESSION_FILE\" ]; then\n  tail -n 1 \"$PI_SESSION_FILE\"\nfi\n```\n\n这些变量会注入到可由 LLM 调用的 Bash 工具中，不会注入到用户输入的 `!` 或 `!!` 命令中。\n\n<a id=\"custom-bash-tools\"></a>\n### 自定义 Bash 工具\n\n使用 `createBashTool()` 创建的 Bash 工具注册到 Pi 后，默认会公开会话环境。注入发生在 `spawnHook` 之前，因此钩子会通过 `ctx.env` 接收这些变量：\n\n```typescript\nconst bashTool = createBashTool(cwd, {\n  spawnHook: (ctx) => ({\n    ...ctx,\n    env: { ...ctx.env, CI: \"1\" },\n  }),\n});\n```\n\n可独立于 Spawn 钩子禁用会话元数据：\n\n```typescript\nconst bashTool = createBashTool(cwd, {\n  exposeSessionEnvironment: false,\n  spawnHook: (ctx) => ctx,\n});\n```\n\n禁用后，Pi 会移除这些变量继承到的值，避免嵌套 Pi 进程暴露过时的父会话元数据。\n\n<a id=\"pi-process-configuration\"></a>\n## Pi 进程配置\n\n以下变量由 Pi 自身读取：\n\n| 变量 | 说明 |\n|----------|-------------|\n| `PI_CODING_AGENT_DIR` | 覆盖配置目录；默认为 `~/.pi/agent` |\n| `PI_CODING_AGENT_SESSION_DIR` | 覆盖会话存储目录；其优先级低于 `--session-dir` |\n| `PI_PACKAGE_DIR` | 覆盖包目录，适用于 Nix/Guix 存储路径 |\n| `PI_OFFLINE` | 禁用启动时的网络操作，包括更新检查、包更新和安装/更新遥测 |\n| `PI_SKIP_VERSION_CHECK` | 禁用对 `pi.dev` 最新版本接口的请求 |\n| `PI_TELEMETRY` | 覆盖安装/更新遥测和 Provider 归因标头：`1`/`true`/`yes` 或 `0`/`false`/`no` |\n| `PI_CACHE_RETENTION` | 在 Provider 支持时设为 `long`，使用延长的提示词缓存 |\n| `PI_SHARE_VIEWER_URL` | 覆盖基础 URL，供此命令使用：`/share` |\n| `PI_HARDWARE_CURSOR` | 设为 `1` 以显示硬件光标；参阅[终端设置](terminal-setup.md) |\n| `VISUAL`、`EDITOR` | 未设置 `externalEditor` 时使用的外部编辑器回退项 |\n| `HTTP_PROXY`、`HTTPS_PROXY` | 代理出站 HTTP 请求 |\n\n诸如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 的 Provider 凭据和云 Provider 配置列在[提供商](providers.md#environment-variables-or-auth-file)中。\n",
-      "description": "Pi 以三种方式使用环境变量：",
-      "headingIds": {
-        "2": "环境变量",
-        "13": "进程标记",
-        "18": "bash-工具会话环境",
-        "50": "自定义-bash-工具",
-        "75": "pi-进程配置"
-      },
-      "headings": [
-        {
-          "level": 2,
-          "title": "进程标记",
-          "id": "进程标记",
-          "line": 13
-        },
-        {
-          "level": 2,
-          "title": "Bash 工具会话环境",
-          "id": "bash-工具会话环境",
-          "line": 18
-        },
-        {
-          "level": 3,
-          "title": "自定义 Bash 工具",
-          "id": "自定义-bash-工具",
-          "line": 50
-        },
-        {
-          "level": 2,
-          "title": "Pi 进程配置",
-          "id": "pi-进程配置",
-          "line": 75
-        }
-      ],
-      "sha256": "c95e455425491b7933300163a0e903e23c8d93ace624da9629667e062905e990"
     }
   }
 }
