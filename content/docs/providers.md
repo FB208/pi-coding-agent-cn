@@ -48,6 +48,7 @@ Anthropic 订阅身份验证适用于 Claude Pro/Max 账户。第三方工具框
 
 - 运行 `/login openrouter`，然后选择 **Sign in with OpenRouter**，打开 OpenRouter PKCE 授权流程
 - 授权会创建一个由用户控制的 OpenRouter API 密钥，费用从 OpenRouter 余额中扣除
+- 在远程/无头计算机上（例如通过 SSH），浏览器无法访问环回回调；请改为将最终重定向 URL（或授权码）粘贴到登录提示中
 - 仍可通过 **Use an API key** 使用 `OPENROUTER_API_KEY`
 
 ### Radius

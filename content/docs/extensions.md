@@ -988,9 +988,11 @@ ctx.sessionManager.buildContextEntries()    // Active branch entries with compac
 ctx.sessionManager.getLeafId()              // Current leaf entry ID
 ```
 
-### ctx.modelRegistry / ctx.model / ctx.thinkingLevel
+### ctx.modelRegistry / ctx.model / ctx.thinkingLevel / ctx.scopedModels
 
 访问模型、Provider 和已解析的身份验证信息。`ctx.modelRegistry.getProvider(id)` 返回有效的 pi-ai Provider；`getProviderAuth(id)` 无需已加载模型即可解析其当前 API 密钥、标头、基础 URL 和 Provider 作用域环境。`ctx.model` 是当前活动模型，`ctx.thinkingLevel` 是其当前生效的思考级别。
+
+`ctx.scopedModels` 是限定到当前会话的只读模型列表——与 `/scoped-models` 命令显示的集合相同。它在会话开始时根据 `--models` CLI 标志和 `enabledModels` 设置解析（使用 minimatch 对可用模型目录中的 `provider/modelId` 或裸 `modelId` 进行匹配）。未配置范围限定时它为空，表示所有可用模型均可使用。每一项为 `{ model, thinkingLevel? }`，其中 `thinkingLevel` 仅在某个模式固定了思考级别时设置（例如 `anthropic/*:high`）。使用它可以填充一个与内置选择器一致的模型选择器，而无需通过 `ctx.modelRegistry.getAvailable()` 枚举整个模型目录。
 
 ### ctx.signal
 
@@ -1573,6 +1575,27 @@ const userScoped = commands.filter((command) => command.sourceInfo.scope === "us
 ### pi.registerMessageRenderer(customType, renderer)
 
 为具有您的 `customType` 的自定义消息注册自定义 TUI 渲染器。自定义消息通过 `pi.sendMessage()` 创建并参与 LLM 上下文。参见 [自定义 UI](#自定义-ui)。
+
+### pi.registerMarkdownTransformer(transformer)
+
+为普通用户文本、助手文本和思考块中的 Markdown 注册转换器。转换器按扩展加载顺序运行，每个转换器都会接收上一个转换器返回的 Markdown。转换链结束后，Pi 使用内置渲染器渲染转换后的内容。
+
+转换器接收 Markdown 字符串和一个包含以下字段的上下文：
+
+- `messageType` — `"user"`、`"assistant"` 或 `"assistant-thinking"`
+- `isStreaming` — 对助手的部分更新为 `true`；对用户消息、已完成的助手消息和恢复的消息为 `false`。
+- `availableWidth` — 转换后 Markdown 内容可用的准确终端列数
+
+返回转换后的 Markdown：
+
+```typescript
+pi.registerMarkdownTransformer((markdown, { messageType, isStreaming }) => {
+  if (isStreaming || messageType === "assistant-thinking") return markdown;
+  return markdown.replaceAll("-->", "→");
+});
+```
+
+如果转换器抛出异常，Pi 会保留此前已生成的 Markdown，并继续运行下一个转换器。该钩子仅影响显示：会话和模型上下文中的原始消息保持不变。它会在收到新的用户消息、助手流式更新、恢复会话消息及终端宽度变化时运行，因此转换器应保持同步且开销较低。
 
 ### pi.registerEntryRenderer(customType, renderer)
 

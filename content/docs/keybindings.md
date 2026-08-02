@@ -78,6 +78,19 @@
 | `tui.select.confirm` | `enter` | 确认选择 |
 | `tui.select.cancel` | `escape`、`ctrl+c` | 取消选择 |
 
+### TUI 全屏视口
+
+这些操作适用于交互模式使用 `--ui-mode fullscreen` 的情况，作用于主要的对话记录滚动区域。双指触控板和鼠标滚轮输入会滚动指针所在的区域；当指针位于固定的编辑器、状态和底栏停靠区域上时，则回退为滚动对话记录。点击 OSC 8 超链接会使用默认处理程序打开。按住鼠标主键拖动可选择文本并复制到剪贴板；在对话记录顶部或底部边缘按住时，会自动滚动到屏幕外的内容。
+
+| 键绑定标识 | 默认值 | 说明 |
+|--------|---------|-------------|
+| `tui.altScreen.pageUp` | `pageUp` | 将对话记录向上滚动一页 |
+| `tui.altScreen.pageDown` | `pageDown` | 将对话记录向下滚动一页 |
+| `tui.altScreen.previousPrompt` | `ctrl+shift+up` | 跳转到上一条已标记消息 |
+| `tui.altScreen.nextPrompt` | `ctrl+shift+down` | 跳转到下一条已标记消息 |
+| `tui.altScreen.top` | `home` | 滚动到对话记录开头 |
+| `tui.altScreen.bottom` | `end` | 滚动到对话记录末尾并跟随新输出 |
+
 ### 应用程序
 
 | 键绑定 ID | 默认值 | 说明 |

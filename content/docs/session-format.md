@@ -125,6 +125,8 @@ interface Usage {
 }
 ```
 
+导出的 pi-ai `StopReason` 类型还包含 `"pending"`，但该值仅用于流式事件中的部分消息。终态 `done`/`error` 消息会在 Pi 持久化助手消息之前将其替换为完成原因，因此 `"pending"` 不应出现在会话 JSONL 中。
+
 <a id="extended-message-types-from-pi-coding-agent"></a>
 ### 扩展消息类型（来自 pi-coding-agent）
 
