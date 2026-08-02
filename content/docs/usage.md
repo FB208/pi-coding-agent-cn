@@ -238,11 +238,16 @@ pi --no-extensions -e ./my-extension.ts
 |--------|-------------|
 | `--system-prompt <text>` | 替换默认提示词；仍会追加上下文文件和技能 |
 | `--append-system-prompt <text>` | 追加到系统提示词 |
+| `--ui-mode <mode>` | UI 模式：`regular`（默认）或实验性的 `fullscreen` |
 | `--verbose` | 强制显示详细启动信息 |
 | `-a`、`--approve` | 针对此次运行信任项目本地文件 |
 | `-na`、`--no-approve` | 针对此次运行忽略项目本地文件 |
 | `-h`、`--help` | 显示帮助 |
 | `-v`、`--version` | 显示版本 |
+
+在 `fullscreen` 模式下，对话记录会在终端视口内滚动，而排队消息、工作状态、扩展小组件、编辑器和底栏固定在底部。鼠标/触控板输入会滚动指针所在的区域；键盘视口操作始终可用。内联图片可在支持 Kitty 图形协议的终端中显示，包括 Kitty 和 Ghostty。在 iTerm2 中，图片会渲染为文本占位符，因为其内联图片协议无法在应用程序自行滚动时删除或裁剪图片位置。在 `regular` 模式下，Pi 使用主屏幕和终端自身的回滚缓冲区，iTerm2 内联图片仍可正常显示。
+
+要默认使用全屏模式，请在 `/settings` 中将 **UI 模式** 设置为 `fullscreen`。更改将在重启 Pi 后生效。
 
 ### 文件参数
 

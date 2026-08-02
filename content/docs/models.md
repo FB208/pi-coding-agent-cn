@@ -456,6 +456,7 @@ Direct OpenAI GPT-5.6 Sol、Terra 和 Luna 默认使用`272000`上下文窗口�
 |`supportsDeveloperRole`|使用`developer`与`system`角色|
 |`supportsReasoningEffort`|支持`reasoning_effort`参数|
 |`supportsUsageInStreaming`|支持`stream_options: { include_usage: true }`（默认：`true`）|
+|`supportsFinishReason`|流式响应是否包含 `finish_reason`。设为 `false` 时，pi 会在流结束时推断 `stop` 或 `toolUse`。默认：`true`。|
 |`maxTokensField`|使用`max_completion_tokens`或`max_tokens`|
 |`requiresToolResultName`|在工具结果消息中包含`name`|
 |`requiresAssistantAfterToolResult`|在工具结果之后的用户消息之前插入辅助消息|
