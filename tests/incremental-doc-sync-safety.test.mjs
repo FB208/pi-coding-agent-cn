@@ -8,9 +8,13 @@ import {
   analyzeMarkdown,
   applyStagedChanges,
   buildComparePlan,
+  formatShanghaiDate,
   prependChangelogEntry,
+  validateChangelogOrder,
   validateLegacyTranslation,
   validateNavigationTranslation,
+  validateNavigationCoverage,
+  validateNavigationConfig,
   validateTranslatedStructure,
 } from "../scripts/sync-upstream.mjs";
 
@@ -34,6 +38,11 @@ test("完全相同的提交不会生成写入计划", () => {
   assert.equal(plan.checkpointOnly, false);
   assert.deepEqual(plan.docs, []);
   assert.deepEqual(plan.images, []);
+});
+
+test("同步日期固定使用 Asia/Shanghai 而不是 UTC 日期", () => {
+  assert.equal(formatShanghaiDate(new Date("2026-08-02T15:59:59Z")), "2026-08-02");
+  assert.equal(formatShanghaiDate(new Date("2026-08-02T16:00:00Z")), "2026-08-03");
 });
 
 test("Compare 计划覆盖文档与图片的新增、删除和重命名", () => {
@@ -121,11 +130,27 @@ test("导航翻译拒绝原样英文并保留技术名词", () => {
   assert.equal(validateNavigationTranslation("OpenAI", "OpenAI"), "OpenAI");
 });
 
+test("文档结构与导航必须一一对应，禁止不可搜索的孤立新增页", () => {
+  const navigation = [{ title: "文档", items: [{ title: "首页", path: "index.md" }] }];
+  assert.equal(validateNavigationCoverage(["index.md"], navigation), true);
+  assert.throws(() => validateNavigationCoverage(["index.md", "orphan.md"], navigation), /导航缺少 orphan\.md/u);
+  assert.throws(() => validateNavigationCoverage([], navigation), /导航多出 index\.md/u);
+});
+
+test("目标 docs.json 的完整 schema 在翻译前可确定性校验", () => {
+  assert.equal(validateNavigationConfig({ navigation: [{ title: "Docs", items: [{ title: "Home", path: "index.md" }] }] }), true);
+  assert.throws(() => validateNavigationConfig({ navigation: [{ title: "Docs", items: [{ path: "index.md" }] }] }), /无效文档项/u);
+  assert.throws(() => validateNavigationConfig({ navigation: [{ title: "Docs", items: [{ title: "One", path: "index.md" }, { title: "Two", path: "index.md" }] }] }), /重复引用/u);
+});
+
 test("变更日志按完整提交去重，同版本不同提交仍可记录", () => {
   const first = { date: "2026-07-17", version: "1.0.0", commit: sha("a") };
   const second = { date: "2026-07-17", version: "1.0.0", commit: sha("b") };
   assert.deepEqual(prependChangelogEntry([first], second), [second, first]);
   assert.throws(() => prependChangelogEntry([first], { ...second, commit: first.commit }), /重复写入/u);
+  assert.equal(validateChangelogOrder([second, first], second.commit), true);
+  assert.throws(() => validateChangelogOrder([first, { ...second, date: "2026-07-18" }]), /单调不增/u);
+  assert.throws(() => validateChangelogOrder([first], second.commit), /索引 0/u);
 });
 
 test("事务层按 Windows 路径键拒绝同文件写删冲突", async () => {

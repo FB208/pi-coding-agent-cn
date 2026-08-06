@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHeadingSlugger } from "../lib/doc-links.mjs";
 import { unified } from "unified";
@@ -16,8 +17,281 @@ const PACKAGE_PATH = `${CODING_AGENT_ROOT}/package.json`;
 const NAVIGATION_PATH = `${DOCS_ROOT}/docs.json`;
 const COMPARE_FILE_LIMIT = 300;
 const DEFAULT_MODEL = "openai/gpt-4.1";
+const DEFAULT_MODEL_CONCURRENCY = 2;
+const DEFAULT_RAW_CONCURRENCY = 6;
+const DEFAULT_GITHUB_TIMEOUT_MS = 20_000;
+const DEFAULT_RAW_TIMEOUT_MS = 30_000;
+const DEFAULT_MODEL_TIMEOUT_MS = 120_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 300_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 900_000;
+const DEFAULT_REQUEST_RETRIES = 2;
+const DEFAULT_RETRY_BASE_MS = 500;
+const DEFAULT_RETRY_MAX_MS = 8_000;
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const markdownParser = unified().use(remarkParse).use(remarkGfm);
+
+/** 安全读取整数配置，拒绝拼写错误、负数及可能压垮服务的过大值。 */
+export function parseBoundedInteger(value, fallback, { name = "配置", min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const normalized = typeof value === "number" ? String(value) : value;
+  if (!/^(?:0|[1-9]\d*)$/u.test(normalized)) throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数。`);
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数。`);
+  return parsed;
+}
+
+/** 创建 FIFO 有界并发执行器；同步抛错和异步拒绝都会正确释放槽位。 */
+export function createConcurrencyLimiter(limit, options = {}) {
+  const concurrency = parseBoundedInteger(limit, limit, { name: "并发数", min: 1, max: 64 });
+  const queue = [];
+  let active = 0;
+  const signal = options.signal;
+  const abortReason = () => signal?.reason ?? Object.assign(new Error("任务已取消。"), { name: "AbortError" });
+  const rejectPending = () => {
+    while (queue.length) queue.shift().reject(abortReason());
+  };
+  signal?.addEventListener("abort", rejectPending, { once: true });
+  const drain = () => {
+    if (signal?.aborted) {
+      rejectPending();
+      return;
+    }
+    while (active < concurrency && queue.length) {
+      const item = queue.shift();
+      active += 1;
+      Promise.resolve()
+        .then(item.task)
+        .then(item.resolve, item.reject)
+        .finally(() => {
+          active -= 1;
+          drain();
+        });
+    }
+  };
+  const run = (task) => {
+    if (typeof task !== "function") return Promise.reject(new TypeError("并发执行器只接受函数。"));
+    if (signal?.aborted) return Promise.reject(abortReason());
+    return new Promise((resolvePromise, rejectPromise) => {
+      queue.push({ task, resolve: resolvePromise, reject: rejectPromise });
+      drain();
+    });
+  };
+  Object.defineProperties(run, {
+    activeCount: { get: () => active },
+    pendingCount: { get: () => queue.length },
+    concurrency: { value: concurrency },
+  });
+  return run;
+}
+
+/** 创建本次同步的阶段计时和网络请求计数器。 */
+export function createSyncTelemetry(clock = () => performance.now()) {
+  return { clock, startedAt: clock(), stages: new Map(), requests: new Map() };
+}
+
+function requestCounters(telemetry, category) {
+  if (!telemetry) return null;
+  if (!telemetry.requests.has(category)) {
+    telemetry.requests.set(category, { attempts: 0, succeeded: 0, failed: 0, retries: 0, timeouts: 0, rateLimited: 0, serverErrors: 0 });
+  }
+  return telemetry.requests.get(category);
+}
+
+async function measureStage(telemetry, name, task) {
+  const startedAt = telemetry.clock();
+  try {
+    return await task();
+  } finally {
+    telemetry.stages.set(name, (telemetry.stages.get(name) ?? 0) + telemetry.clock() - startedAt);
+  }
+}
+
+/** 返回可稳定序列化的性能快照，供日志、任务邮件或测试消费。 */
+export function snapshotSyncTelemetry(telemetry) {
+  const stages = Object.fromEntries([...telemetry.stages].map(([name, duration]) => [name, Math.round(duration)]));
+  const requests = Object.fromEntries([...telemetry.requests].map(([name, counts]) => [name, { ...counts }]));
+  return { stagesMs: stages, requests };
+}
+
+/** 统一按任务约定的 Asia/Shanghai 生成 YYYY-MM-DD，避免 UTC 跨日。 */
+export function formatShanghaiDate(value = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(value);
+  const field = (type) => parts.find((part) => part.type === type)?.value;
+  return `${field("year")}-${field("month")}-${field("day")}`;
+}
+
+function retryAfterMilliseconds(response, maximum) {
+  const value = response.headers?.get?.("retry-after");
+  if (!value) return null;
+  const seconds = Number(value);
+  const delay = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - Date.now();
+  return Number.isFinite(delay) ? Math.min(maximum, Math.max(0, delay)) : null;
+}
+
+function transientNetworkError(error) {
+  if (!error) return false;
+  if (error.name === "TimeoutError" || error.name === "AbortError" || error instanceof TypeError) return true;
+  const code = error.code ?? error.cause?.code;
+  return ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "ENETDOWN", "ENETUNREACH", "EHOSTUNREACH", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"].includes(code);
+}
+
+function abortableDelay(milliseconds, signal) {
+  if (milliseconds <= 0) return Promise.resolve();
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason ?? new Error("请求已取消。"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      rejectPromise(signal.reason ?? new Error("请求已取消。"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, milliseconds);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * 执行带单次超时和有限退避重试的 HTTP 请求。
+ * 只有 429、5xx、超时及明确的瞬时网络错误会重试；响应体也受同一超时约束。
+ */
+export async function requestWithRetry(url, init = {}, options = {}) {
+  const timeoutMs = parseBoundedInteger(options.timeoutMs, DEFAULT_GITHUB_TIMEOUT_MS, { name: "请求超时", min: 1, max: 300_000 });
+  const maxRetries = parseBoundedInteger(options.maxRetries, DEFAULT_REQUEST_RETRIES, { name: "请求重试次数", min: 0, max: 5 });
+  const baseDelayMs = parseBoundedInteger(options.baseDelayMs, DEFAULT_RETRY_BASE_MS, { name: "重试基础延迟", min: 0, max: 30_000 });
+  const maxDelayMs = parseBoundedInteger(options.maxDelayMs, DEFAULT_RETRY_MAX_MS, { name: "重试最大延迟", min: 0, max: 60_000 });
+  if (baseDelayMs > maxDelayMs) throw new Error("重试基础延迟不能大于最大延迟。");
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持 fetch。" );
+  const sleep = options.sleep ?? abortableDelay;
+  const parseResponse = options.parseResponse ?? (async (response) => response);
+  const category = options.category ?? "http";
+  const counters = requestCounters(options.telemetry, category);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const externalSignal = init.signal;
+    const forwardAbort = () => controller.abort(externalSignal.reason);
+    if (externalSignal?.aborted) forwardAbort();
+    else externalSignal?.addEventListener("abort", forwardAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      const timeoutError = new Error(`${url} 请求在 ${timeoutMs}ms 后超时。`);
+      timeoutError.name = "TimeoutError";
+      controller.abort(timeoutError);
+    }, timeoutMs);
+    if (counters) counters.attempts += 1;
+    let retryDelay = Math.min(maxDelayMs, baseDelayMs * (2 ** attempt));
+    let retryable = false;
+    let failure;
+    try {
+      const response = await fetchImpl(url, { ...init, signal: controller.signal });
+      if (!response.ok) {
+        const body = String(await response.text()).slice(0, 1_000);
+        const error = new Error(`${url} 请求失败：${response.status}${body ? ` ${body}` : ""}`);
+        error.status = response.status;
+        retryable = response.status === 429 || response.status >= 500;
+        retryDelay = retryAfterMilliseconds(response, maxDelayMs) ?? retryDelay;
+        if (response.status === 429 && counters) counters.rateLimited += 1;
+        if (response.status >= 500 && counters) counters.serverErrors += 1;
+        throw error;
+      }
+      const parsed = await parseResponse(response);
+      if (counters) counters.succeeded += 1;
+      return parsed;
+    } catch (error) {
+      failure = timedOut
+        ? Object.assign(new Error(`${url} 请求在 ${timeoutMs}ms 后超时。`, { cause: error }), { name: "TimeoutError" })
+        : error;
+      if (timedOut && counters) counters.timeouts += 1;
+      retryable ||= timedOut || (!externalSignal?.aborted && transientNetworkError(error));
+      if (counters) counters.failed += 1;
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", forwardAbort);
+    }
+    if (!retryable || externalSignal?.aborted || attempt === maxRetries) throw failure;
+    if (counters) counters.retries += 1;
+    await sleep(retryDelay, externalSignal);
+  }
+  throw new Error(`${url} 请求重试状态异常。`);
+}
+
+/** 为一次同步创建共享的模型/raw 限流器和网络策略。 */
+export function createSyncRuntime(options = {}) {
+  const env = options.env ?? process.env;
+  const setting = (optionName, envName, fallback, min, max) => parseBoundedInteger(
+    options[optionName] ?? env[envName],
+    fallback,
+    { name: envName, min, max },
+  );
+  const telemetry = options.telemetry ?? createSyncTelemetry(options.clock);
+  const settings = {
+    totalTimeoutMs: setting("totalTimeoutMs", "SYNC_TOTAL_TIMEOUT_MS", DEFAULT_TOTAL_TIMEOUT_MS, 10, 3_600_000),
+    commandTimeoutMs: setting("commandTimeoutMs", "SYNC_COMMAND_TIMEOUT_MS", DEFAULT_COMMAND_TIMEOUT_MS, 1_000, 900_000),
+    maxRetries: setting("maxRetries", "SYNC_REQUEST_RETRIES", DEFAULT_REQUEST_RETRIES, 0, 5),
+    retryBaseMs: setting("retryBaseMs", "SYNC_RETRY_BASE_MS", DEFAULT_RETRY_BASE_MS, 0, 30_000),
+    retryMaxMs: setting("retryMaxMs", "SYNC_RETRY_MAX_MS", DEFAULT_RETRY_MAX_MS, 0, 60_000),
+    githubTimeoutMs: setting("githubTimeoutMs", "SYNC_GITHUB_TIMEOUT_MS", DEFAULT_GITHUB_TIMEOUT_MS, 100, 300_000),
+    rawTimeoutMs: setting("rawTimeoutMs", "SYNC_RAW_TIMEOUT_MS", DEFAULT_RAW_TIMEOUT_MS, 100, 300_000),
+    modelTimeoutMs: setting("modelTimeoutMs", "SYNC_MODEL_TIMEOUT_MS", DEFAULT_MODEL_TIMEOUT_MS, 100, 300_000),
+    rawConcurrency: setting("rawConcurrency", "SYNC_RAW_CONCURRENCY", DEFAULT_RAW_CONCURRENCY, 1, 16),
+    modelConcurrency: setting("modelConcurrency", "SYNC_MODEL_CONCURRENCY", DEFAULT_MODEL_CONCURRENCY, 1, 8),
+  };
+  const controller = new AbortController();
+  const totalTimer = setTimeout(() => {
+    const error = Object.assign(new Error(`同步任务超过总时限 ${settings.totalTimeoutMs}ms。`), { name: "TimeoutError" });
+    controller.abort(error);
+  }, settings.totalTimeoutMs);
+  const runtime = {
+    telemetry,
+    signal: controller.signal,
+    abort: (reason) => {
+      if (!controller.signal.aborted) controller.abort(reason ?? Object.assign(new Error("同步任务已取消。"), { name: "AbortError" }));
+    },
+    dispose: () => clearTimeout(totalTimer),
+    totalTimeoutMs: settings.totalTimeoutMs,
+    commandTimeoutMs: settings.commandTimeoutMs,
+    fetchImpl: options.fetchImpl ?? globalThis.fetch,
+    sleep: options.sleep ?? abortableDelay,
+    maxRetries: settings.maxRetries,
+    retryBaseMs: settings.retryBaseMs,
+    retryMaxMs: settings.retryMaxMs,
+    githubTimeoutMs: settings.githubTimeoutMs,
+    rawTimeoutMs: settings.rawTimeoutMs,
+    modelTimeoutMs: settings.modelTimeoutMs,
+    rawLimiter: null,
+    modelLimiter: null,
+  };
+  runtime.rawLimiter = createConcurrencyLimiter(settings.rawConcurrency, { signal: runtime.signal });
+  runtime.modelLimiter = createConcurrencyLimiter(settings.modelConcurrency, { signal: runtime.signal });
+  return runtime;
+}
+
+/** 首个失败会取消共享运行时，并等待同批任务全部收敛后再抛错。 */
+export async function runConcurrentTasks(tasks, runtime) {
+  let firstError = null;
+  const watched = tasks.map((task) => Promise.resolve().then(() => typeof task === "function" ? task() : task).catch((error) => {
+    if (firstError === null) {
+      firstError = error;
+      runtime?.abort?.(error);
+    }
+    throw error;
+  }));
+  const settled = await Promise.allSettled(watched);
+  if (firstError !== null) throw firstError;
+  return settled.map((result) => result.value);
+}
 
 /** 生成稳定的 SHA-256。 */
 export function sha256(value) {
@@ -314,7 +588,7 @@ export function splitMarkdownForModel(markdown, limit = 18000, file = "Markdown"
 }
 
 /** 合并修改页面，只把无法按旧英文哈希复用的章节交给翻译器。 */
-export async function mergeIncrementalTranslation({ oldSource, newSource, oldTranslation, file, translateSection }) {
+export async function mergeIncrementalTranslation({ oldSource, newSource, oldTranslation, file, translateSection, runtime }) {
   const oldSections = splitMarkdownSections(oldSource, `${file}（旧英文）`);
   const newSections = splitMarkdownSections(newSource, `${file}（新英文）`);
   const translatedSections = splitMarkdownSections(oldTranslation, `${file}（现有中文）`);
@@ -343,29 +617,29 @@ export async function mergeIncrementalTranslation({ oldSource, newSource, oldTra
   }
 
   const used = new Set();
-  const output = [];
   const changedSectionTitles = [];
   let reusedCount = 0;
   let translatedCount = 0;
-  for (const section of newSections) {
+  const prepared = newSections.map((section) => {
     const hash = sectionHash(section.raw);
     const match = (byHash.get(hash) ?? []).find((index) => !used.has(index));
     if (match !== undefined) {
       used.add(match);
-      output.push(translatedSections[match].raw);
       reusedCount += 1;
-      continue;
+      return { section, reused: translatedSections[match].raw };
     }
     changedSectionTitles.push(section.title || "前言");
-    if (!section.raw.trim()) {
-      output.push(section.raw);
-      continue;
-    }
+    return { section, reused: null };
+  });
+  // 各变化章节可以并行准备；生产调用仍由共享模型限流器控制全局并发。
+  const output = await runConcurrentTasks(prepared.map(async ({ section, reused }) => {
+    if (reused !== null) return reused;
+    if (!section.raw.trim()) return section.raw;
     const translated = await translateSection(section.raw, file, section.title || "前言");
     validateTranslatedStructure(section.raw, translated, `${file} / ${section.title || "前言"}`, { requireH1: false, requireSourceAnchors: false });
-    output.push(translated);
     translatedCount += 1;
-  }
+    return translated;
+  }), runtime);
   const markdown = output.join("");
   validateLegacyTranslation(newSource, markdown, file, { requireSourceAnchors: false });
   return { markdown, reusedSections: reusedCount, translatedSections: translatedCount, changedSectionTitles };
@@ -475,21 +749,57 @@ export function buildComparePlan({ baseSha, targetSha, currentVersion, targetVer
   };
 }
 
+function commonRequestOptions(runtime, category, timeoutMs, parseResponse) {
+  return {
+    category,
+    timeoutMs,
+    maxRetries: runtime.maxRetries,
+    baseDelayMs: runtime.retryBaseMs,
+    maxDelayMs: runtime.retryMaxMs,
+    fetchImpl: runtime.fetchImpl,
+    sleep: runtime.sleep,
+    telemetry: runtime.telemetry,
+    parseResponse,
+  };
+}
+
 /** 创建认证可选的 JSON 请求，错误信息绝不包含令牌。 */
-async function requestJson(url, { token, ...init } = {}) {
+async function requestJson(url, { token, runtime: suppliedRuntime, category = "github-api", timeoutMs, limiter, ...init } = {}) {
+  const runtime = suppliedRuntime ?? createSyncRuntime();
+  const ownsRuntime = !suppliedRuntime;
   const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(init.headers ?? {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(url, { ...init, headers });
-  if (!response.ok) throw new Error(`${url} 请求失败：${response.status} ${await response.text()}`);
-  return response.json();
+  const request = () => requestWithRetry(url, { ...init, headers, signal: init.signal ?? runtime.signal }, commonRequestOptions(
+    runtime,
+    category,
+    timeoutMs ?? (category === "model" ? runtime.modelTimeoutMs : runtime.githubTimeoutMs),
+    (response) => response.json(),
+  ));
+  try {
+    return await (limiter ? limiter(request) : request());
+  } finally {
+    if (ownsRuntime) runtime.dispose();
+  }
 }
 
 /** 从同一个不可变提交 SHA 读取上游文本或二进制内容。 */
-async function fetchPinned(sha, path, binary = false) {
+async function fetchPinned(sha, path, binary = false, suppliedRuntime) {
+  const runtime = suppliedRuntime ?? createSyncRuntime();
+  const ownsRuntime = !suppliedRuntime;
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
-  const response = await fetch(`https://raw.githubusercontent.com/${REPOSITORY}/${sha}/${encodedPath}`);
-  if (!response.ok) throw new Error(`读取上游 ${path}@${sha.slice(0, 12)} 失败：${response.status}`);
-  return binary ? Buffer.from(await response.arrayBuffer()) : response.text();
+  const url = `https://raw.githubusercontent.com/${REPOSITORY}/${sha}/${encodedPath}`;
+  try {
+    return await runtime.rawLimiter(() => requestWithRetry(url, { signal: runtime.signal }, commonRequestOptions(
+      runtime,
+      "raw",
+      runtime.rawTimeoutMs,
+      binary ? async (response) => Buffer.from(await response.arrayBuffer()) : (response) => response.text(),
+    )));
+  } catch (error) {
+    throw new Error(`读取上游 ${path}@${sha.slice(0, 12)} 失败：${error.message}`, { cause: error });
+  } finally {
+    if (ownsRuntime) runtime.dispose();
+  }
 }
 
 /** 读取 UTF-8 JSON。 */
@@ -507,41 +817,65 @@ function localPath(base, upstreamRelative, label) {
 }
 
 /** 调用 GitHub Models；只在确实有新自然语言需要翻译时要求令牌。 */
-async function modelCompletion(content, { token, model }) {
+async function modelCompletion(content, { token, model, runtime: suppliedRuntime }) {
   if (!token) throw new Error("存在需要翻译的新内容，但缺少 GITHUB_TOKEN。" );
-  const response = await requestJson("https://models.github.ai/inference/chat/completions", {
-    token,
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model, temperature: 0.1, messages: [{ role: "user", content }] }),
-  });
-  const output = response.choices?.[0]?.message?.content;
-  if (typeof output !== "string" || !output.trim()) throw new Error("翻译模型没有返回内容。" );
-  return output.trimEnd();
-}
-
-/** 翻译一个页面或变化章节，失败时只重试当前输入一次。 */
-async function translateMarkdown(markdown, file, context) {
-  const tree = parseMarkdown(markdown, file);
-  if (!hasTranslatableProse(tree)) return markdown;
-  const parts = splitMarkdownForModel(markdown, 18000, file);
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const output = [];
-    for (let index = 0; index < parts.length; index += 1) {
-      const prompt = `逐句忠实翻译下面的 Pi Coding Agent Markdown 为简体中文，不摘要、不删节、不补充。严格保持 Markdown/HTML 结构、标题级别、链接目标、图片路径、引用标识、围栏代码块、行内代码、表格和列表原样；只翻译自然语言、标题及链接文字。API、类型、变量、命令和示例值保持英文。这是 ${file} 的${context ? `“${context}”章节` : "新增页面"}，第 ${index + 1}/${parts.length} 段。只返回 Markdown。\n\n${parts[index]}`;
-      output.push(await modelCompletion(prompt, contextOptions));
-    }
-    const result = `${output.join("\n\n").trimEnd()}\n`;
-    try {
-      validateTranslatedStructure(markdown, result, `${file}${context ? ` / ${context}` : ""}`, { requireH1: !context });
-      return result;
-    } catch (error) {
-      if (attempt === 2) throw error;
-    }
+  const runtime = suppliedRuntime ?? createSyncRuntime();
+  try {
+    const response = await requestJson("https://models.github.ai/inference/chat/completions", {
+      token,
+      runtime,
+      category: "model",
+      timeoutMs: runtime.modelTimeoutMs,
+      limiter: runtime.modelLimiter,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, temperature: 0.1, messages: [{ role: "user", content }] }),
+    });
+    const output = response.choices?.[0]?.message?.content;
+    if (typeof output !== "string" || !output.trim()) throw new Error("翻译模型没有返回内容。" );
+    return output.trimEnd();
+  } finally {
+    if (!suppliedRuntime) runtime.dispose();
   }
 }
 
-let contextOptions = { token: process.env.GITHUB_TOKEN, model: process.env.TRANSLATION_MODEL || DEFAULT_MODEL };
+/** 翻译一个页面或变化章节；每个失败分片独立重试，成功分片不会重做。 */
+export async function translateMarkdown(markdown, file, context, options = {}) {
+  const tree = parseMarkdown(markdown, file);
+  if (!hasTranslatableProse(tree)) return markdown;
+  const parts = splitMarkdownForModel(markdown, options.partLimit ?? 18_000, file);
+  const validationAttempts = parseBoundedInteger(options.validationAttempts, 2, { name: "分片翻译校验次数", min: 1, max: 3 });
+  const baseCompletionOptions = options.completionOptions ?? contextOptions;
+  const ownedRuntime = !options.complete && !baseCompletionOptions.runtime ? createSyncRuntime() : null;
+  const completionOptions = ownedRuntime ? { ...baseCompletionOptions, runtime: ownedRuntime } : baseCompletionOptions;
+  const complete = options.complete ?? ((prompt) => modelCompletion(prompt, completionOptions));
+  const runtime = completionOptions.runtime;
+  try {
+    const output = await runConcurrentTasks(parts.map(async (part, index) => {
+      let lastError;
+      for (let attempt = 1; attempt <= validationAttempts; attempt += 1) {
+        const prompt = `逐句忠实翻译下面的 Pi Coding Agent Markdown 为简体中文，不摘要、不删节、不补充。严格保持 Markdown/HTML 结构、标题级别、链接目标、图片路径、引用标识、围栏代码块、行内代码、表格和列表原样；只翻译自然语言、标题及链接文字。API、类型、变量、命令和示例值保持英文。这是 ${file} 的${context ? `“${context}”章节` : "新增页面"}，第 ${index + 1}/${parts.length} 段。只返回 Markdown。\n\n${parts[index]}`;
+        try {
+          const translated = await complete(prompt, { file, context, part, index, total: parts.length, attempt });
+          validateTranslatedStructure(part, translated, `${file}${context ? ` / ${context}` : ""} / 分片 ${index + 1}`, { requireH1: false, requireSourceAnchors: false });
+          return translated;
+        } catch (error) {
+          lastError = error;
+          if (attempt === validationAttempts) throw error;
+        }
+      }
+      throw lastError;
+    }), runtime);
+    const result = `${output.join("\n\n").trimEnd()}\n`;
+    // 若跨分片拼接仍不合法，无法可靠定位责任分片，直接失败而不是重做已成功分片。
+    validateTranslatedStructure(markdown, result, `${file}${context ? ` / ${context}` : ""}`, { requireH1: !context });
+    return result;
+  } finally {
+    ownedRuntime?.dispose();
+  }
+}
+
+const contextOptions = { token: process.env.GITHUB_TOKEN, model: process.env.TRANSLATION_MODEL || DEFAULT_MODEL };
 
 /** 校验导航翻译包含所需中文并保留技术字面量。 */
 export function validateNavigationTranslation(label, output) {
@@ -554,16 +888,19 @@ export function validateNavigationTranslation(label, output) {
   return output;
 }
 /** 单独翻译导航新增或变化的短标题。 */
-async function translateNavigationLabel(label) {
+async function translateNavigationLabel(label, completionOptions = contextOptions) {
   if (!/[A-Za-z]/u.test(label)) return label;
+  let lastError;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const output = await modelCompletion(`把下面的 Pi 文档导航标题忠实翻译为简体中文。API、SDK、RPC、JSON、TUI、Windows、Termux、tmux、Shell 等技术名词保持原样。只返回单行标题，不加引号或解释。\n\n${label}`, contextOptions);
     try {
+      const output = await modelCompletion(`把下面的 Pi 文档导航标题忠实翻译为简体中文。API、SDK、RPC、JSON、TUI、Windows、Termux、tmux、Shell 等技术名词保持原样。只返回单行标题，不加引号或解释。\n\n${label}`, completionOptions);
       return validateNavigationTranslation(label, output);
     } catch (error) {
+      lastError = error;
       if (attempt === 2) throw error;
     }
   }
+  throw lastError;
 }
 /** 验证旧英文导航与现有中文导航仍按组和路径对齐。 */
 function validateOldNavigation(oldConfig, oldNavigation) {
@@ -577,10 +914,27 @@ function validateOldNavigation(oldConfig, oldNavigation) {
   return translatedGroups;
 }
 
+/** 在启动任何导航翻译前完整校验 docs.json 的分组、标题、路径和唯一性。 */
+export function validateNavigationConfig(config) {
+  if (!Array.isArray(config?.navigation)) throw new Error("目标 docs.json 缺少 navigation 数组。" );
+  const seenPaths = new Set();
+  for (const group of config.navigation) {
+    if (typeof group.title !== "string" || !Array.isArray(group.items)) throw new Error("目标 docs.json 含有无效导航分组。" );
+    for (const item of group.items) {
+      if (typeof item.title !== "string" || typeof item.path !== "string" || !/^([^/]+\.md)$/u.test(item.path)) throw new Error(`目标 docs.json 含有无效文档项：${JSON.stringify(item)}`);
+      validateRelativePath(item.path, "导航文档路径");
+      if (seenPaths.has(item.path)) throw new Error(`目标 docs.json 重复引用 ${item.path}。`);
+      seenPaths.add(item.path);
+    }
+  }
+  return true;
+}
+
 /** 只翻译新增或英文标题变化的导航字符串。 */
-export async function buildNavigation({ oldConfig, newConfig, oldNavigation, translateLabel }) {
+export async function buildNavigation({ oldConfig, newConfig, oldNavigation, translateLabel, runtime }) {
+  validateNavigationConfig(oldConfig);
+  validateNavigationConfig(newConfig);
   const translatedGroups = validateOldNavigation(oldConfig, oldNavigation);
-  if (!Array.isArray(newConfig?.navigation)) throw new Error("目标 docs.json 缺少 navigation 数组。" );
   const oldGroupTitles = new Map(oldConfig.navigation.map((group, index) => [group.title, translatedGroups[index].title]));
   const oldItems = new Map();
   oldConfig.navigation.forEach((group, groupIndex) => group.items.forEach((item, itemIndex) => {
@@ -591,24 +945,35 @@ export async function buildNavigation({ oldConfig, newConfig, oldNavigation, tra
     if (!labelCache.has(label)) labelCache.set(label, Promise.resolve(translateLabel(label)));
     return labelCache.get(label);
   };
-  const seenPaths = new Set();
-  const navigation = [];
-  for (const group of newConfig.navigation) {
-    if (typeof group.title !== "string" || !Array.isArray(group.items)) throw new Error("目标 docs.json 含有无效导航分组。" );
-    const title = oldGroupTitles.get(group.title) ?? await translateOnce(group.title);
-    const items = [];
-    for (const item of group.items) {
-      if (typeof item.title !== "string" || typeof item.path !== "string" || !/^([^/]+\.md)$/u.test(item.path)) throw new Error(`目标 docs.json 含有无效文档项：${JSON.stringify(item)}`);
-      validateRelativePath(item.path, "导航文档路径");
-      if (seenPaths.has(item.path)) throw new Error(`目标 docs.json 重复引用 ${item.path}。`);
-      seenPaths.add(item.path);
+  const navigation = await runConcurrentTasks(newConfig.navigation.map(async (group) => {
+    const titlePromise = oldGroupTitles.has(group.title) ? Promise.resolve(oldGroupTitles.get(group.title)) : translateOnce(group.title);
+    const itemsPromise = runConcurrentTasks(group.items.map(async (item) => {
       const oldItem = oldItems.get(item.path);
-      items.push({ title: oldItem?.sourceTitle === item.title ? oldItem.translatedTitle : await translateOnce(item.title), path: item.path });
-    }
-    navigation.push({ title, items });
-  }
+      const title = oldItem?.sourceTitle === item.title ? oldItem.translatedTitle : await translateOnce(item.title);
+      return { title, path: item.path };
+    }), runtime);
+    const [title, items] = await runConcurrentTasks([titlePromise, itemsPromise], runtime);
+    return { title, items };
+  }), runtime);
   navigation.push({ title: "项目", items: [{ title: "中文文档变更日志", path: "changelog" }] });
   return navigation;
+}
+
+/** 要求文档结构与可生成导航一一对应，避免产生搜索和导航不可达的孤立页面。 */
+export function validateNavigationCoverage(structurePaths, navigation) {
+  const expected = new Set(structurePaths);
+  const actual = [];
+  for (const group of navigation ?? []) {
+    for (const item of group.items ?? []) if (typeof item.path === "string" && item.path.endsWith(".md")) actual.push(item.path);
+  }
+  if (new Set(actual).size !== actual.length) throw new Error("中文导航包含重复文档页面。");
+  const actualSet = new Set(actual);
+  const missing = [...expected].filter((path) => !actualSet.has(path)).sort();
+  const extra = [...actualSet].filter((path) => !expected.has(path)).sort();
+  if (missing.length || extra.length) {
+    throw new Error(`文档结构与导航不一致${missing.length ? `；导航缺少 ${missing.join("、")}` : ""}${extra.length ? `；导航多出 ${extra.join("、")}` : ""}`);
+  }
+  return true;
 }
 
 /** 为网页 JSON 数据构建唯一、可追溯的中文变更日志条目。 */
@@ -649,11 +1014,31 @@ export function buildChangelogEntry({ plan, oldNavigation, newNavigation, docRes
   };
 }
 
+/** 校验日期倒排、提交唯一性以及可选的本次首项约束。 */
+export function validateChangelogOrder(changelog, expectedFirstCommit) {
+  if (!Array.isArray(changelog)) throw new Error("content/changelog.json 必须是数组。");
+  const commits = new Set();
+  let previousDate = null;
+  changelog.forEach((item, index) => {
+    if (!item || typeof item.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(item.date)) {
+      throw new Error(`变更日志第 ${index + 1} 项缺少有效日期。`);
+    }
+    if (previousDate !== null && previousDate < item.date) throw new Error("变更日志日期必须单调不增，最新记录位于顶部。");
+    if (typeof item.commit !== "string" || commits.has(item.commit)) throw new Error(`变更日志包含无效或重复提交：${item.commit ?? "<缺失>"}`);
+    commits.add(item.commit);
+    previousDate = item.date;
+  });
+  if (expectedFirstCommit && changelog[0]?.commit !== expectedFirstCommit) throw new Error("本次变更日志条目必须位于索引 0。");
+  return true;
+}
+
 /** 把变更日志条目按完整提交去重后放到数组顶部。 */
 export function prependChangelogEntry(changelog, entry) {
-  if (!Array.isArray(changelog)) throw new Error("content/changelog.json 必须是数组。");
+  validateChangelogOrder(changelog);
   if (changelog.some((item) => item.commit === entry.commit)) throw new Error(`变更日志已包含目标提交 ${entry.commit}，拒绝重复写入。`);
-  return [entry, ...changelog];
+  const next = [entry, ...changelog];
+  validateChangelogOrder(next, entry.commit);
+  return next;
 }
 
 /** 递归列出本地图片，用于 Windows 路径冲突校验。 */
@@ -688,39 +1073,141 @@ async function directoryExists(path) {
   }
 }
 
-/** 在 Windows 和 Linux 上顺序运行一个验收命令。 */
-async function runCommand(command, args, cwd) {
+/** 在 Windows 和 Linux 上运行带取消和硬超时的验收命令。 */
+export async function runCommand(command, args, cwd, options = {}) {
+  const timeoutMs = parseBoundedInteger(options.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, { name: "命令超时", min: 1, max: 900_000 });
+  const signal = options.signal;
+  if (signal?.aborted) throw signal.reason ?? Object.assign(new Error("命令已取消。"), { name: "AbortError" });
   await new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(command, args, { cwd, stdio: "inherit", shell: false });
-    child.once("error", rejectPromise);
+    const child = spawn(command, args, {
+      cwd,
+      stdio: "inherit",
+      shell: false,
+      detached: process.platform !== "win32",
+    });
+    let failure = null;
+    let settled = false;
+    let forceTimer = null;
+    let forceSent = false;
+    let forceComplete = false;
+    let childExited = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
+      signal?.removeEventListener("abort", onAbort);
+      if (error) rejectPromise(error);
+      else resolvePromise();
+    };
+    const terminateTree = (force) => {
+      if (!child.pid) return Promise.resolve();
+      if (process.platform === "win32") {
+        return new Promise((resolveTermination) => {
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", ...(force ? ["/F"] : [])], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          killer.once("error", resolveTermination);
+          killer.once("exit", resolveTermination);
+        });
+      }
+      try {
+        process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM");
+      } catch (error) {
+        if (error.code !== "ESRCH") {
+          try { child.kill(force ? "SIGKILL" : "SIGTERM"); } catch {}
+        }
+      }
+      return Promise.resolve();
+    };
+    const stop = (error) => {
+      if (failure === null) failure = error;
+      void terminateTree(false);
+      forceTimer ??= setTimeout(async () => {
+        forceSent = true;
+        await terminateTree(true);
+        forceComplete = true;
+        if (childExited) finish(failure);
+      }, 250);
+    };
+    const onAbort = () => stop(signal.reason ?? Object.assign(new Error("命令已取消。"), { name: "AbortError" }));
+    const timer = setTimeout(() => stop(Object.assign(new Error(`命令超时：${command} ${args.join(" ")}（${timeoutMs}ms）`), { name: "TimeoutError" })), timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    child.once("error", (error) => {
+      if (failure) {
+        forceSent = true;
+        void terminateTree(true).then(() => {
+          forceComplete = true;
+          finish(failure);
+        });
+      } else finish(error);
+    });
     child.once("exit", (code, signal) => {
-      if (code === 0) resolvePromise();
-      else rejectPromise(new Error(`命令失败：${command} ${args.join(" ")}（退出码 ${code ?? "无"}${signal ? `，信号 ${signal}` : ""}）`));
+      childExited = true;
+      if (failure && forceSent && forceComplete) finish(failure);
+      else if (failure) return;
+      else if (code === 0) finish();
+      else stop(new Error(`命令失败：${command} ${args.join(" ")}（退出码 ${code ?? "无"}${signal ? `，信号 ${signal}` : ""}）`));
     });
   });
 }
 
-/** 按项目规则执行结构、测试和两套构建验收。 */
-export async function runProjectVerification(root = PROJECT_ROOT) {
-  await runCommand(process.execPath, ["scripts/validate-doc-structure.mjs"], root);
-  await runCommand(process.execPath, ["--test", "tests/incremental-doc-sync.test.mjs"], root);
+/** 无变化时快速验证源数据、生成数据、搜索页面集合和导航仍完全一致。 */
+export async function validateUnchangedGeneratedState(root = PROJECT_ROOT) {
+  const [structure, navigation, source, changelog, generated] = await Promise.all([
+    readJson(join(root, "content", "source-structure.json")),
+    readJson(join(root, "content", "navigation.json")),
+    readJson(join(root, "content", "source.json")),
+    readJson(join(root, "content", "changelog.json")),
+    readJson(join(root, "app", "generated-docs.json")),
+  ]);
+  validateNavigationCoverage(Object.keys(structure), navigation);
+  validateChangelogOrder(changelog);
+  if (JSON.stringify(generated.source) !== JSON.stringify(source)) throw new Error("生成数据的上游来源与 content/source.json 不一致。");
+  if (JSON.stringify(generated.navigation) !== JSON.stringify(navigation)) throw new Error("生成数据的导航与 content/navigation.json 不一致。");
+  if (JSON.stringify(generated.changelog) !== JSON.stringify(changelog)) throw new Error("生成数据的变更日志与 content/changelog.json 不一致。");
+  const items = navigation.flatMap((group) => group.items ?? []).filter((item) => item.path?.endsWith(".md"));
+  const expectedIds = items.map((item) => item.path.replace(/\.md$/u, "")).sort();
+  const generatedIds = Object.keys(generated.docs ?? {}).sort();
+  if (JSON.stringify(generatedIds) !== JSON.stringify(expectedIds)) throw new Error("生成页面集合与导航不一致，站内搜索可能缺页。");
+  await Promise.all(items.map(async (item) => {
+    const markdown = await readFile(join(root, "content", "docs", item.path), "utf8");
+    const id = item.path.replace(/\.md$/u, "");
+    if (generated.docs[id]?.sha256 !== sha256(markdown)) throw new Error(`${item.path} 的生成页面不是当前中文源码。`);
+  }));
+  return true;
+}
+
+/** 无上游变化时执行不会改写构建产物的快速只读验收。 */
+export async function runUnchangedVerification(root = PROJECT_ROOT, options = {}) {
+  await runCommand(process.execPath, ["scripts/validate-doc-structure.mjs"], root, options);
+  await validateUnchangedGeneratedState(root);
+  await runCommand(process.execPath, ["scripts/validate-doc-links.mjs"], root, options);
+}
+
+/** 按项目规则执行结构、两套构建和完整测试验收。 */
+export async function runProjectVerification(root = PROJECT_ROOT, options = {}) {
+  await runCommand(process.execPath, ["scripts/validate-doc-structure.mjs"], root, options);
   const npmArgs = process.env.npm_execpath
     ? [process.env.npm_execpath]
     : process.platform === "win32"
       ? [join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")]
       : null;
   if (npmArgs) {
-    await runCommand(process.execPath, [...npmArgs, "run", "build:pages"], root);
-    await runCommand(process.execPath, [...npmArgs, "run", "build"], root);
+    await runCommand(process.execPath, [...npmArgs, "run", "build:pages"], root, options);
+    await runCommand(process.execPath, [...npmArgs, "run", "build"], root, options);
   } else {
-    await runCommand("npm", ["run", "build:pages"], root);
-    await runCommand("npm", ["run", "build"], root);
+    await runCommand("npm", ["run", "build:pages"], root, options);
+    await runCommand("npm", ["run", "build"], root, options);
   }
   const testFiles = (await readdir(join(root, "tests")))
     .filter((file) => file.endsWith(".test.mjs") && !file.endsWith(".candidate.test.mjs"))
     .sort()
     .map((file) => join("tests", file));
-  await runCommand(process.execPath, ["--test", ...testFiles], root);
+  await runCommand(process.execPath, ["--test", ...testFiles], root, options);
 }
 
 /** 应用候选文件并执行验收；任一步失败都恢复所有受影响的源文件。 */
@@ -814,16 +1301,20 @@ export function parseArguments(argv) {
 }
 
 /** 读取提交和比较信息，生成不触发翻译的只读计划。 */
-async function loadPlan({ targetRef, token, contentDir }) {
+async function loadPlan({ targetRef, token, contentDir, runtime }) {
   const current = await readJson(join(contentDir, "source.json"));
   if (typeof current.commit !== "string" || typeof current.version !== "string") throw new Error("content/source.json 缺少 commit 或 version。" );
-  const commit = await requestJson(`https://api.github.com/repos/${REPOSITORY}/commits/${encodeURIComponent(targetRef)}`, { token });
+  const commit = await requestJson(`https://api.github.com/repos/${REPOSITORY}/commits/${encodeURIComponent(targetRef)}`, { token, runtime });
   if (!/^[0-9a-f]{40}$/iu.test(commit.sha)) throw new Error("GitHub 未返回完整目标提交 SHA。" );
   const targetSha = commit.sha;
-  const compare = current.commit === targetSha
+  const comparePromise = current.commit === targetSha
     ? { status: "identical", files: [], merge_base_commit: { sha: current.commit } }
-    : await requestJson(`https://api.github.com/repos/${REPOSITORY}/compare/${current.commit}...${targetSha}?per_page=100`, { token });
-  const packageJson = JSON.parse(await fetchPinned(targetSha, PACKAGE_PATH));
+    : requestJson(`https://api.github.com/repos/${REPOSITORY}/compare/${current.commit}...${targetSha}?per_page=100`, { token, runtime });
+  const [compare, packageText] = await runConcurrentTasks([
+    comparePromise,
+    fetchPinned(targetSha, PACKAGE_PATH, false, runtime),
+  ], runtime);
+  const packageJson = JSON.parse(packageText);
   if (typeof packageJson.version !== "string") throw new Error("目标 package.json 缺少 version。" );
   if (current.commit === targetSha && current.version !== packageJson.version) throw new Error("本地基线提交与目标相同，但版本记录不一致。" );
   return { current, plan: buildComparePlan({ baseSha: current.commit, targetSha, currentVersion: current.version, targetVersion: packageJson.version, compare }) };
@@ -837,133 +1328,183 @@ export async function runSync(argv = process.argv.slice(2), options = {}) {
     return { help: true };
   }
   const root = options.root ? resolve(options.root) : PROJECT_ROOT;
-  const verify = options.verify ?? (() => runProjectVerification(root));
+  const runtime = options.runtime ?? createSyncRuntime(options);
+  const commandOptions = { signal: runtime.signal, timeoutMs: runtime.commandTimeoutMs };
+  const verify = options.verify ?? (() => runProjectVerification(root, commandOptions));
+  const verifyUnchanged = options.verifyUnchanged ?? (() => runUnchangedVerification(root, commandOptions));
   const generatedDocsPath = join(root, "app", "generated-docs.json");
   const contentDir = join(root, "content");
   const docsDir = join(contentDir, "docs");
   const imagesDir = join(root, "public", "docs-images");
   const token = options.token ?? process.env.GITHUB_TOKEN;
-  contextOptions = { token, model: options.model ?? process.env.TRANSLATION_MODEL ?? DEFAULT_MODEL };
-  const { current, plan } = await loadPlan({ targetRef: args.target, token, contentDir });
-  if (args.plan) {
-    console.log(JSON.stringify(plan, null, 2));
-    return { plan, wrote: false };
-  }
-  const date = (options.now ?? new Date()).toISOString().slice(0, 10);
-  const nextSource = { ...current, version: plan.targetVersion, commit: plan.targetSha, syncedAt: date, repository: REPOSITORY_URL, docsPath: `${CODING_AGENT_ROOT}/docs` };
-  if (plan.unchanged) {
-    await applyStagedChanges({ writes: [], deletes: [], jsonWrites: [], extraRollbackPaths: [generatedDocsPath], verify });
-    console.log(`官方 Pi ${plan.targetVersion} 仍为 ${plan.targetSha.slice(0, 12)}，没有变化；已完成结构、测试和双目标构建验收。`);
-    return { plan, wrote: false };
-  }
-  if (plan.checkpointOnly) {
-    const checkpointSource = { ...current, commit: plan.targetSha, syncedAt: date };
-    await applyStagedChanges({ writes: [], deletes: [], jsonWrites: [{ path: join(contentDir, "source.json"), value: checkpointSource }], extraRollbackPaths: [generatedDocsPath], verify });
-    console.log(`上游只有无关代码变化，已把比较基线推进到 ${plan.targetSha.slice(0, 12)}；未调用翻译模型，也未生成日志。`);
-    return { plan, wrote: true, checkpointOnly: true };
-  }
-
-  const [oldStructure, oldNavigation, changelog] = await Promise.all([
-    readJson(join(contentDir, "source-structure.json")),
-    readJson(join(contentDir, "navigation.json")),
-    readJson(join(contentDir, "changelog.json")),
-  ]);
-  if (changelog.some((entry) => entry.commit === plan.targetSha)) throw new Error(`变更日志已包含目标提交 ${plan.targetSha}，但本地基线尚未推进，拒绝重复写入。`);
-  const nextStructure = structuredClone(oldStructure);
-  const writes = [];
-  const deletes = [];
-  const docResults = [];
-  const sourceCache = new Map();
-  const sourceText = async (sha, path) => {
-    const key = `${sha}:${path}`;
-    if (!sourceCache.has(key)) sourceCache.set(key, fetchPinned(sha, `${DOCS_ROOT}/${path}`));
-    return sourceCache.get(key);
-  };
-
-  for (const operation of plan.docs) {
-    const oldPath = operation.oldPath;
-    const newPath = operation.newPath;
-    let oldSource = null;
-    let oldTranslation = null;
-    if (oldPath) {
-      if (!oldStructure[oldPath]) throw new Error(`${oldPath} 不在基线 source-structure.json 中。`);
-      [oldSource, oldTranslation] = await Promise.all([
-        sourceText(plan.baseSha, oldPath),
-        readFile(localPath(docsDir, oldPath, "现有中文文档"), "utf8"),
-      ]);
-      if (sha256(oldSource) !== oldStructure[oldPath].sha256) throw new Error(`${oldPath} 的基线英文哈希与 source-structure.json 不一致。`);
+  const runContext = { token, model: options.model ?? process.env.TRANSLATION_MODEL ?? DEFAULT_MODEL, runtime };
+  const totalStartedAt = runtime.telemetry.clock();
+  try {
+    const { current, plan } = await measureStage(runtime.telemetry, "load-plan", () => loadPlan({ targetRef: args.target, token, contentDir, runtime }));
+    if (args.plan) {
+      console.log(JSON.stringify(plan, null, 2));
+      return { plan, wrote: false, requiresPublish: false };
     }
-    if (operation.status === "removed") {
-      delete nextStructure[oldPath];
-      deletes.push(localPath(docsDir, oldPath, "待删除中文文档"));
-      docResults.push({ ...operation, reusedSections: 0, translatedSections: 0, changedSectionTitles: [] });
-      continue;
+    const date = formatShanghaiDate(options.now ?? new Date());
+    const nextSource = { ...current, version: plan.targetVersion, commit: plan.targetSha, syncedAt: date, repository: REPOSITORY_URL, docsPath: `${CODING_AGENT_ROOT}/docs` };
+    if (plan.unchanged) {
+      await measureStage(runtime.telemetry, "verify-unchanged", verifyUnchanged);
+      console.log(`官方 Pi ${plan.targetVersion} 仍为 ${plan.targetSha.slice(0, 12)}，没有变化；已完成快速只读验收。`);
+      return { plan, outcome: "unchanged", wrote: false, requiresPublish: false };
     }
-    if (operation.status === "added" && oldStructure[newPath]) throw new Error(`${newPath} 被标记为新增，但基线结构中已存在。`);
-    const newSource = await sourceText(plan.targetSha, newPath);
-    let result;
-    if (operation.status === "added") {
-      const markdown = await translateMarkdown(newSource, newPath, "");
-      validateTranslatedStructure(newSource, markdown, newPath, { requireSourceAnchors: false });
-      result = { markdown, reusedSections: 0, translatedSections: splitMarkdownSections(newSource, newPath).filter((section) => section.raw.trim()).length, changedSectionTitles: ["新增页面"] };
+    if (plan.checkpointOnly) {
+      const checkpointSource = { ...current, commit: plan.targetSha, syncedAt: date };
+      await measureStage(runtime.telemetry, "apply-and-verify", () => applyStagedChanges({
+        writes: [],
+        deletes: [],
+        jsonWrites: [{ path: join(contentDir, "source.json"), value: checkpointSource }],
+        extraRollbackPaths: [generatedDocsPath],
+        verify,
+      }));
+      console.log(`上游只有无关代码变化，已把比较基线推进到 ${plan.targetSha.slice(0, 12)}；未调用翻译模型，也未生成日志。`);
+      return { plan, outcome: "checkpoint", wrote: true, checkpointOnly: true, requiresPublish: true };
+    }
+
+    const [oldStructure, oldNavigation, changelog] = await measureStage(runtime.telemetry, "read-local-state", () => Promise.all([
+      readJson(join(contentDir, "source-structure.json")),
+      readJson(join(contentDir, "navigation.json")),
+      readJson(join(contentDir, "changelog.json")),
+    ]));
+    if (changelog.some((entry) => entry.commit === plan.targetSha)) throw new Error(`变更日志已包含目标提交 ${plan.targetSha}，但本地基线尚未推进，拒绝重复写入。`);
+    const nextStructure = structuredClone(oldStructure);
+    const writes = [];
+    const deletes = [];
+    const sourceCache = new Map();
+    const sourceText = (sha, path) => {
+      const key = `${sha}:${path}`;
+      if (!sourceCache.has(key)) sourceCache.set(key, fetchPinned(sha, `${DOCS_ROOT}/${path}`, false, runtime));
+      return sourceCache.get(key);
+    };
+
+    const projectedPaths = new Set(Object.keys(oldStructure));
+    for (const operation of plan.docs) {
+      if (operation.oldPath) projectedPaths.delete(operation.oldPath);
+      if (operation.newPath) projectedPaths.add(operation.newPath);
+    }
+    let navigationConfigs = null;
+    if (plan.navigationChanged) {
+      navigationConfigs = await measureStage(runtime.telemetry, "prefetch-navigation", () => runConcurrentTasks([
+        fetchPinned(plan.baseSha, NAVIGATION_PATH, false, runtime).then(JSON.parse),
+        fetchPinned(plan.targetSha, NAVIGATION_PATH, false, runtime).then(JSON.parse),
+      ], runtime));
+      validateNavigationConfig(navigationConfigs[0]);
+      validateNavigationConfig(navigationConfigs[1]);
+      validateNavigationCoverage(projectedPaths, navigationConfigs[1]?.navigation);
     } else {
-      result = await mergeIncrementalTranslation({
-        oldSource,
-        newSource,
-        oldTranslation,
-        file: newPath,
-        translateSection: (markdown, file, section) => translateMarkdown(markdown, file, section),
+      validateNavigationCoverage(projectedPaths, oldNavigation);
+    }
+
+    // 先按 Compare 计划并发预取所需固定 SHA 文件，绝不枚举全站。
+    await measureStage(runtime.telemetry, "prefetch-doc-sources", () => runConcurrentTasks(plan.docs.flatMap((operation) => [
+      operation.oldPath ? sourceText(plan.baseSha, operation.oldPath) : null,
+      operation.newPath ? sourceText(plan.targetSha, operation.newPath) : null,
+    ].filter(Boolean)), runtime));
+
+    const docCandidates = await measureStage(runtime.telemetry, "prepare-documents", () => runConcurrentTasks(plan.docs.map(async (operation) => {
+      const oldPath = operation.oldPath;
+      const newPath = operation.newPath;
+      let oldSource = null;
+      let oldTranslation = null;
+      if (oldPath) {
+        if (!oldStructure[oldPath]) throw new Error(`${oldPath} 不在基线 source-structure.json 中。`);
+        [oldSource, oldTranslation] = await runConcurrentTasks([
+          sourceText(plan.baseSha, oldPath),
+          readFile(localPath(docsDir, oldPath, "现有中文文档"), "utf8"),
+        ], runtime);
+        if (sha256(oldSource) !== oldStructure[oldPath].sha256) throw new Error(`${oldPath} 的基线英文哈希与 source-structure.json 不一致。`);
+      }
+      if (operation.status === "removed") {
+        return { operation, oldTranslation, newSource: null, result: { reusedSections: 0, translatedSections: 0, changedSectionTitles: [] } };
+      }
+      if (operation.status === "added" && oldStructure[newPath]) throw new Error(`${newPath} 被标记为新增，但基线结构中已存在。`);
+      const newSource = await sourceText(plan.targetSha, newPath);
+      let result;
+      if (operation.status === "added") {
+        const markdown = await translateMarkdown(newSource, newPath, "", { completionOptions: runContext });
+        validateTranslatedStructure(newSource, markdown, newPath, { requireSourceAnchors: false });
+        result = { markdown, reusedSections: 0, translatedSections: splitMarkdownSections(newSource, newPath).filter((section) => section.raw.trim()).length, changedSectionTitles: ["新增页面"] };
+      } else {
+        result = await mergeIncrementalTranslation({
+          oldSource,
+          newSource,
+          oldTranslation,
+          file: newPath,
+          runtime,
+          translateSection: (markdown, file, section) => translateMarkdown(markdown, file, section, { completionOptions: runContext }),
+        });
+      }
+      return { operation, oldTranslation, newSource, result };
+    }), runtime));
+    const docResults = [];
+    for (const { operation, oldTranslation, newSource, result } of docCandidates) {
+      const { oldPath, newPath } = operation;
+      if (operation.status === "removed") {
+        delete nextStructure[oldPath];
+        deletes.push(localPath(docsDir, oldPath, "待删除中文文档"));
+      } else {
+        if (oldPath && oldPath !== newPath) {
+          delete nextStructure[oldPath];
+          deletes.push(localPath(docsDir, oldPath, "重命名旧中文文档"));
+        }
+        nextStructure[newPath] = { sha256: sha256(newSource), headings: analyzeMarkdown(newSource, newPath).headings };
+        if (result.markdown !== oldTranslation || oldPath !== newPath) writes.push({ path: localPath(docsDir, newPath, "中文文档目标"), content: result.markdown, encoding: "utf8" });
+      }
+      docResults.push({ ...operation, ...result });
+    }
+    assertNoWindowsPathCollisions(Object.keys(nextStructure), "中文文档结构路径");
+
+    await measureStage(runtime.telemetry, "prepare-images", async () => {
+      const nextImageSet = new Set(await listRelativeFiles(imagesDir));
+      for (const operation of plan.images) {
+        if (operation.oldPath && !nextImageSet.has(operation.oldPath)) throw new Error(`基线图片不存在：${operation.oldPath}`);
+        if (operation.status === "added" && nextImageSet.has(operation.newPath)) throw new Error(`新增图片目标已存在：${operation.newPath}`);
+        if (operation.newPath) nextImageSet.add(operation.newPath);
+        if (operation.oldPath && operation.oldPath !== operation.newPath) nextImageSet.delete(operation.oldPath);
+      }
+      const imageContents = await runConcurrentTasks(plan.images.map((operation) => operation.newPath
+        ? fetchPinned(plan.targetSha, `${DOCS_ROOT}/images/${operation.newPath}`, true, runtime)
+        : null), runtime);
+      plan.images.forEach((operation, index) => {
+        if (operation.newPath) writes.push({ path: localPath(imagesDir, operation.newPath, "文档图片目标"), content: imageContents[index] });
+        if (operation.oldPath && operation.oldPath !== operation.newPath) deletes.push(localPath(imagesDir, operation.oldPath, "待删除文档图片"));
       });
-    }
-    if (oldPath && oldPath !== newPath) {
-      delete nextStructure[oldPath];
-      deletes.push(localPath(docsDir, oldPath, "重命名旧中文文档"));
-    }
-    nextStructure[newPath] = { sha256: sha256(newSource), headings: analyzeMarkdown(newSource, newPath).headings };
-    if (result.markdown !== oldTranslation || oldPath !== newPath) writes.push({ path: localPath(docsDir, newPath, "中文文档目标"), content: result.markdown, encoding: "utf8" });
-    docResults.push({ ...operation, ...result });
-  }
-  assertNoWindowsPathCollisions(Object.keys(nextStructure), "中文文档结构路径");
+      assertNoWindowsPathCollisions([...nextImageSet], "文档图片路径");
+    });
 
-  const existingImages = await listRelativeFiles(imagesDir);
-  const nextImageSet = new Set(existingImages);
-  for (const operation of plan.images) {
-    if (operation.oldPath && !nextImageSet.has(operation.oldPath)) throw new Error(`基线图片不存在：${operation.oldPath}`);
-    if (operation.status === "added" && nextImageSet.has(operation.newPath)) throw new Error(`新增图片目标已存在：${operation.newPath}`);
-    if (operation.newPath) {
-      const content = await fetchPinned(plan.targetSha, `${DOCS_ROOT}/images/${operation.newPath}`, true);
-      writes.push({ path: localPath(imagesDir, operation.newPath, "文档图片目标"), content });
-      nextImageSet.add(operation.newPath);
+    let newNavigation = oldNavigation;
+    if (plan.navigationChanged) {
+      const [oldConfig, newConfig] = navigationConfigs;
+      newNavigation = await measureStage(runtime.telemetry, "prepare-navigation", () => buildNavigation({
+        oldConfig,
+        newConfig,
+        oldNavigation,
+        runtime,
+        translateLabel: (label) => translateNavigationLabel(label, runContext),
+      }));
     }
-    if (operation.oldPath && operation.oldPath !== operation.newPath) {
-      deletes.push(localPath(imagesDir, operation.oldPath, "待删除文档图片"));
-      nextImageSet.delete(operation.oldPath);
-    }
-  }
-  assertNoWindowsPathCollisions([...nextImageSet], "文档图片路径");
+    validateNavigationCoverage(Object.keys(nextStructure), newNavigation);
 
-  let newNavigation = oldNavigation;
-  if (plan.navigationChanged) {
-    const [oldConfig, newConfig] = await Promise.all([
-      fetchPinned(plan.baseSha, NAVIGATION_PATH).then(JSON.parse),
-      fetchPinned(plan.targetSha, NAVIGATION_PATH).then(JSON.parse),
-    ]);
-    newNavigation = await buildNavigation({ oldConfig, newConfig, oldNavigation, translateLabel: translateNavigationLabel });
+    const entry = buildChangelogEntry({ plan, oldNavigation, newNavigation, docResults, date });
+    const jsonWrites = [];
+    if (plan.navigationChanged) jsonWrites.push({ path: join(contentDir, "navigation.json"), value: newNavigation });
+    jsonWrites.push(
+      { path: join(contentDir, "source-structure.json"), value: nextStructure },
+      { path: join(contentDir, "changelog.json"), value: prependChangelogEntry(changelog, entry) },
+      { path: join(contentDir, "source.json"), value: nextSource },
+    );
+    await measureStage(runtime.telemetry, "apply-and-verify", () => applyStagedChanges({ writes, deletes, jsonWrites, extraRollbackPaths: [generatedDocsPath], verify }));
+    console.log(`已增量同步 Pi ${plan.currentVersion} → ${plan.targetVersion}：处理文档 ${plan.docs.length}，图片 ${plan.images.length}，翻译章节 ${docResults.reduce((sum, item) => sum + item.translatedSections, 0)}。`);
+    return { plan, outcome: "updated", wrote: true, requiresPublish: true, entry, docResults };
+  } finally {
+    runtime.dispose?.();
+    runtime.telemetry.stages.set("total", runtime.telemetry.clock() - totalStartedAt);
+    console.error(`[同步性能] ${JSON.stringify(snapshotSyncTelemetry(runtime.telemetry))}`);
   }
-  const navigatedDocs = newNavigation.flatMap((group) => group.items ?? []).map((item) => item.path).filter((path) => path.endsWith(".md"));
-  for (const path of navigatedDocs) if (!nextStructure[path]) throw new Error(`目标导航引用了不存在的文档结构：${path}`);
-
-  const entry = buildChangelogEntry({ plan, oldNavigation, newNavigation, docResults, date });
-  const jsonWrites = [];
-  if (plan.navigationChanged) jsonWrites.push({ path: join(contentDir, "navigation.json"), value: newNavigation });
-  jsonWrites.push(
-    { path: join(contentDir, "source-structure.json"), value: nextStructure },
-    { path: join(contentDir, "changelog.json"), value: prependChangelogEntry(changelog, entry) },
-    { path: join(contentDir, "source.json"), value: nextSource },
-  );
-  await applyStagedChanges({ writes, deletes, jsonWrites, extraRollbackPaths: [generatedDocsPath], verify });
-  console.log(`已增量同步 Pi ${plan.currentVersion} → ${plan.targetVersion}：处理文档 ${plan.docs.length}，图片 ${plan.images.length}，翻译章节 ${docResults.reduce((sum, item) => sum + item.translatedSections, 0)}。`);
-  return { plan, wrote: true, entry, docResults };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
